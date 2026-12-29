@@ -1,0 +1,14 @@
+/target/
+/build/
+.DS_Store
+*.dSYM
+.cache/
+.cargo/config.toml
+CLAUDE.md
+AGENTS.md
+.claude/
+.agents/
+notes/
+*.p12
+*.pem
+*.keychain

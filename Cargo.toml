@@ -1,0 +1,37 @@
+[package]
+name = "lug"
+version = "1.0.0"
+edition = "2021"
+description = "Drag photos, videos and files between an iPhone and a Mac over the cable."
+license = "MIT"
+publish = false
+
+[lib]
+name = "lug"
+path = "src/lib.rs"
+
+[[bin]]
+name = "lug"
+path = "src/main.rs"
+
+[dependencies]
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+objc2 = "0.6"
+objc2-foundation = "0.3"
+objc2-app-kit = "0.3"
+objc2-core-graphics = { version = "0.3", default-features = false, features = ["std", "CGImage"] }
+objc2-quartz-core = { version = "0.3", default-features = false, features = ["std", "CALayer", "objc2-core-foundation", "objc2-core-graphics"] }
+block2 = "0.6"
+dispatch2 = "0.3"
+
+[features]
+# Sample data for screenshots and a self-test of copying; see src/ui/dev.rs.
+dev = []
+
+[profile.release]
+opt-level = "z"
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = true
+debug = false
