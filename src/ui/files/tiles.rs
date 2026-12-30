@@ -2,7 +2,7 @@
 //! in it. The tiles themselves and the grid they sit in.
 
 use super::super::shell::Shell;
-use super::super::{bytes, decorative, is_delete_key, ns, with_shell};
+use super::super::{bytes, decorative, is_arrow_key, is_delete_key, ns, picture_view, select_first, with_shell};
 use super::{is_return_key, Kind, Node};
 use objc2::rc::{Allocated, Retained};
 use objc2::runtime::{AnyObject, ProtocolObject};
@@ -53,7 +53,7 @@ define_class!(
             }
 
             let top = HEIGHT - 8.0 - ICON;
-            let icon = NSImageView::initWithFrame(NSImageView::alloc(mtm), NSRect::new(NSPoint::new(((WIDTH - ICON) / 2.0).floor(), top), NSSize::new(ICON, ICON)));
+            let icon = picture_view(mtm, NSRect::new(NSPoint::new(((WIDTH - ICON) / 2.0).floor(), top), NSSize::new(ICON, ICON)));
             // The icons of the kinds of files are kept small; here they are shown larger.
             icon.setImageScaling(NSImageScaling::ScaleProportionallyUpOrDown);
             icon.setContentTintColor(Some(&NSColor::secondaryLabelColor()));
@@ -209,6 +209,8 @@ define_class!(
                 with_shell(Shell::delete_selection);
             } else if is_return_key(event) && with_shell(Shell::can_rename) == Some(true) {
                 with_shell(Shell::rename);
+            } else if is_arrow_key(event) && self.selectionIndexPaths().is_empty() {
+                select_first(self);
             } else {
                 // SAFETY: the superclass handles every other key, as it would without this class.
                 let _: () = unsafe { msg_send![super(self), keyDown: event] };

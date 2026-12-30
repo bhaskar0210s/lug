@@ -1,23 +1,25 @@
 //! The window: the two tabs in the toolbar, the gallery or the files below
 //! them, and the status strip at the bottom.
 
-use super::camera;
+use super::camera::{self, Failure};
 use super::files::{self, Files};
-use super::gallery::{self as grid, Gallery};
+use super::gallery::{self as grid, Family, Gallery};
+use super::incoming::{Arrived, Landing};
 use super::promise::{Promises, Source};
 use super::session::{self, Stage, Wait};
 use super::status::{self, Status};
-use super::{count, decorative, ns, with_shell, Look, APP};
+use super::{count, decorative, named, ns, on_main, picture_view, with_shell, Look, APP, DELETE, IS_IPAD};
 use block2::RcBlock;
 use lug::apps::App;
+use lug::deletion::{Summary, Wanted};
 use lug::device::Phone;
-use lug::gallery::{Item, Show};
+use lug::gallery::{Item, Listing, Show};
 use lug::usbmux::{Device, Event};
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, Sel};
 use objc2::{sel, MainThreadMarker, MainThreadOnly};
 use objc2_app_kit::{
-    NSAccessibility, NSAutoresizingMaskOptions, NSBackingStoreType, NSColor, NSColorSpace, NSFont,
+    NSAccessibility, NSAlert, NSAlertStyle, NSAutoresizingMaskOptions, NSBackingStoreType, NSColor, NSColorSpace, NSFont,
     NSFontWeightLight, NSFontWeightSemibold, NSImage, NSImageScaling, NSImageSymbolConfiguration, NSImageView, NSMenu, NSMenuItem,
     NSModalResponse, NSModalResponseOK, NSOpenPanel, NSScreen, NSSegmentSwitchTracking, NSSegmentedControl, NSText, NSTextAlignment,
     NSTextField, NSToolbarItem, NSView, NSWindow, NSWindowStyleMask, NSWindowToolbarStyle,
@@ -26,6 +28,8 @@ use objc2_foundation::{NSArray, NSPoint, NSRect, NSSize, NSUserDefaults};
 use std::cell::{Cell, RefCell};
 use std::collections::HashSet;
 use std::path::PathBuf;
+use std::sync::atomic::Ordering;
+use std::thread;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Tab {
@@ -88,8 +92,8 @@ fn place(saved: &str, screens: &[[f64; 4]]) -> Option<[f64; 4]> {
     shown.then_some([x, y, width, height])
 }
 
-/// The smallest the inside of the window can be made.
-const LEAST: (f64, f64) = (560.0, 380.0);
+/// The smallest the inside of the window can be made: the toolbar just fits.
+const LEAST: (f64, f64) = (640.0, 380.0);
 
 fn remembered_look(key: &str, usual: Look) -> Look {
     let word = NSUserDefaults::standardUserDefaults().stringForKey(&ns(key)).map(|word| word.to_string());
@@ -113,10 +117,53 @@ fn delete_question(what: &str, gallery: bool, folder: bool) -> String {
     format!("Delete {what} from the iPhone? {warning}")
 }
 
+/// What the strip says during a delete, of which `gone` out of `all` are done.
+fn deleting(what: &str, gone: usize, all: usize) -> String {
+    match gone * 100 / all {
+        0 => format!("Deleting {what} from the iPhone…"),
+        percent => format!("Deleting {what} from the iPhone… {percent}%"),
+    }
+}
+
+/// What the strip says when some pictures are still on the phone after a delete.
+fn not_deleted(summary: Summary) -> String {
+    let left = summary.kept + summary.missing;
+    let (which, them) = match (left, summary.pictures) {
+        (1, 1) => ("the picture".to_string(), "it"),
+        (1, all) => (format!("1 of {} pictures", count(all)), "it"),
+        (left, all) => (format!("{} of {} pictures", count(left), count(all)), "them"),
+    };
+    if summary.kept == 0 {
+        format!("The iPhone did not offer {which} for deleting. Delete {them} in Photos on the iPhone.")
+    } else {
+        format!("The iPhone kept {which}. Delete {them} in Photos on the iPhone. With iCloud Photos on, only that works.")
+    }
+}
+
+/// What the window about a locked phone says below its title, with `gone` out
+/// of `all` items deleted by the time it was locked.
+fn locked_note(gone: usize, all: usize) -> String {
+    if gone == 0 {
+        return "It is locked, so nothing was deleted.".to_string();
+    }
+    let were = if gone == 1 { "was" } else { "were" };
+    format!("Only {} of {} items {were} deleted before it was locked.", count(gone), count(all))
+}
+
 /// What "Delete from iPhone" is about to delete.
 enum Deletion {
     Gallery(Vec<Item>),
     Files(Vec<files::Doomed>),
+}
+
+/// Why pictures that are not in the camera folders can't be deleted from
+/// here. `None` when all of these can.
+fn why_kept(items: &[Item]) -> Option<&'static str> {
+    if items.iter().any(Item::is_synced) {
+        return Some("Photos that a computer synced to the iPhone can only be taken off by syncing. In the Finder, choose the iPhone, then Photos.");
+    }
+    let elsewhere = items.iter().any(|item| !item.family().0.starts_with("DCIM/"));
+    elsewhere.then_some("Photos that came from iCloud can only be deleted in Photos on the iPhone.")
 }
 
 /// The menu a click with the secondary button opens on a picture or on a row.
@@ -138,7 +185,7 @@ fn context_menu(mtm: MainThreadMarker, target: &AnyObject, files: bool) -> Retai
     if files {
         add("Rename", sel!(renameSelected:));
     }
-    add("Delete from iPhone…", sel!(deleteFromPhone:));
+    add(&named(DELETE), sel!(deleteFromPhone:));
     menu
 }
 
@@ -163,7 +210,7 @@ impl Placeholder {
                 | NSAutoresizingMaskOptions::ViewMaxYMargin,
         );
 
-        let image = NSImageView::initWithFrame(NSImageView::alloc(mtm), NSRect::new(NSPoint::new(0.0, 104.0), NSSize::new(size.width, 70.0)));
+        let image = picture_view(mtm, NSRect::new(NSPoint::new(0.0, 104.0), NSSize::new(size.width, 70.0)));
         // SAFETY: the weight is a constant exported by AppKit.
         image.setSymbolConfiguration(Some(&NSImageSymbolConfiguration::configurationWithPointSize_weight(46.0, unsafe { NSFontWeightLight })));
         image.setContentTintColor(Some(&NSColor::tertiaryLabelColor()));
@@ -189,9 +236,11 @@ impl Placeholder {
     }
 
     fn show(&self, symbol: &str, title: &str, detail: &str) {
-        self.image.setImage(NSImage::imageWithSystemSymbolName_accessibilityDescription(&ns(symbol), None).as_deref());
-        self.title.setStringValue(&ns(title));
-        self.detail.setStringValue(&ns(detail));
+        // The symbols of the two devices are called after them.
+        let symbol = if IS_IPAD.load(Ordering::Relaxed) { symbol.replace("iphone", "ipad") } else { symbol.to_string() };
+        self.image.setImage(NSImage::imageWithSystemSymbolName_accessibilityDescription(&ns(&symbol), None).as_deref());
+        self.title.setStringValue(&ns(&named(title)));
+        self.detail.setStringValue(&ns(&named(detail)));
     }
 }
 
@@ -201,6 +250,7 @@ pub struct Shell {
     pub tabs: Retained<NSSegmentedControl>,
     /// The toolbar's switch between icons and a list, for the tab that is showing.
     pub looks: Retained<NSSegmentedControl>,
+    /// The middle of the window, which takes what is dropped on the gallery.
     placeholder: Placeholder,
     pub gallery: Gallery,
     pub files: Files,
@@ -217,11 +267,22 @@ pub struct Shell {
     back: RefCell<Option<Retained<NSToolbarItem>>>,
     /// Where the icon view of the files is, as the window's title bar says it.
     place: RefCell<String>,
-    /// True from the yes to a delete until the phone has answered.
+    /// True while the phone is asked whether it is unlocked, and from the yes to a delete until it is over.
     deleting: Cell<bool>,
-    /// The gallery items the phone said it deleted, by `Item::thumbnail`.
-    /// They stay out of the window for as long as this phone is attached.
-    gone: RefCell<HashSet<String>>,
+    /// The pictures the phone said it deleted. They stay out of the window
+    /// for as long as this phone is attached.
+    gone: RefCell<HashSet<Family>>,
+}
+
+/// What went wrong as a sentence of its own: with a capital letter and a full stop.
+fn sentence(reason: &str) -> String {
+    let reason = reason.trim_end_matches('.');
+    // `iPhone` and `iPad` are written with a small letter wherever they stand.
+    if reason.starts_with("iP") {
+        return format!("{reason}.");
+    }
+    let mut letters = reason.chars();
+    letters.next().map(|first| format!("{}{}.", first.to_uppercase(), letters.as_str())).unwrap_or_default()
 }
 
 impl Shell {
@@ -255,7 +316,7 @@ impl Shell {
         let bounds = window.contentView().map(|view| view.bounds()).unwrap_or(frame);
         let content = NSView::initWithFrame(NSView::alloc(mtm), bounds);
         let area = NSRect::new(NSPoint::new(0.0, status::HEIGHT), NSSize::new(bounds.size.width, bounds.size.height - status::HEIGHT));
-        let container = NSView::initWithFrame(NSView::alloc(mtm), area);
+        let container = Landing::new(mtm, area);
         container.setAutoresizingMask(NSAutoresizingMaskOptions::ViewWidthSizable | NSAutoresizingMaskOptions::ViewHeightSizable);
         content.addSubview(&container);
 
@@ -287,6 +348,8 @@ impl Shell {
         tabs.setWidth_forSegment(88.0, 0);
         tabs.setWidth_forSegment(88.0, 1);
         tabs.setSelectedSegment(0);
+        // A drag that is held over a tab opens it.
+        tabs.setSpringLoaded(true);
         tabs.setAccessibilityLabel(Some(&ns("Show")));
 
         let symbol = |name: &str, says: &str| NSImage::imageWithSystemSymbolName_accessibilityDescription(&ns(name), Some(&ns(says)));
@@ -346,15 +409,21 @@ impl Shell {
             return match wait {
                 Wait::Unlock => message("lock.iphone", "Unlock the iPhone", "Its photos and files can be read once it is unlocked."),
                 Wait::Trust => message("checkmark.shield", "Trust this Mac", "Tap Trust on the iPhone, then enter its passcode."),
+                Wait::Restart => {
+                    message("arrow.clockwise", "Restart the iPhone", "It has too many files open and can't open any more. A restart clears that.")
+                }
                 Wait::Failed(reason) => {
-                    let reason = reason.trim_end_matches('.');
-                    message("exclamationmark.triangle", "Couldn't read the iPhone", &format!("{reason}. Unplug the iPhone and plug it in again."))
+                    let advice = "Unplug the iPhone and plug it in again. If that doesn't help, restart it.";
+                    message("exclamationmark.triangle", "Couldn't read the iPhone", &format!("{} {advice}", sentence(reason)))
                 }
             };
         }
         match self.tab.get() {
             Tab::Gallery if !self.gallery.is_loaded() => message("photo.on.rectangle", "Reading the gallery…", ""),
             Tab::Gallery if self.gallery.total() == 0 => message("photo.on.rectangle", "No photos or videos", "The gallery of this iPhone is empty."),
+            Tab::Gallery if self.gallery.len() == 0 && self.gallery.concealed() > 0 => {
+                message("eye.slash", "Only hidden items", "Choose View > Show Hidden Items to see them.")
+            }
             Tab::Gallery if self.gallery.len() == 0 => match self.gallery.arrangement().show {
                 Show::Videos => message("video", "No videos", "The gallery of this iPhone holds photos only. Choose View > Photos and Videos to see them."),
                 _ => message("photo", "No photos", "The gallery of this iPhone holds videos only. Choose View > Photos and Videos to see them."),
@@ -520,6 +589,7 @@ impl Shell {
         let generation = session::advance();
         session::set_phone(None);
         self.forget_phone();
+        IS_IPAD.store(device.is_ipad, Ordering::Relaxed);
         *self.device.borrow_mut() = Some(device.clone());
         session::open(device, generation);
         self.update();
@@ -538,11 +608,12 @@ impl Shell {
         *self.device.borrow_mut() = None;
         *self.waits.borrow_mut() = [None, None, None];
         self.gone.borrow_mut().clear();
+        camera::leave();
         self.deleting.set(false);
         // A question about what was on the phone has nothing left to be about.
+        // Copies are not stopped: they wait for the phone to come back.
         self.status.answer(false);
         self.status.set_work(None);
-        self.status.stop("The iPhone was disconnected.");
         self.gallery.clear();
         self.files.clear();
         self.window.setTitle(&ns(APP));
@@ -588,21 +659,22 @@ impl Shell {
     pub fn phone_ready(&self, generation: u64, phone: Phone) {
         if session::is_current(generation) {
             self.waits.borrow_mut()[Stage::Open as usize] = None;
+            IS_IPAD.store(phone.device.is_ipad, Ordering::Relaxed);
             self.window.setTitle(&ns(&phone.name));
             session::set_phone(Some(phone));
             self.update();
         }
     }
 
-    pub fn gallery_loaded(&self, generation: u64, mut items: Vec<Item>) {
+    pub fn gallery_loaded(&self, generation: u64, mut listing: Listing) {
         if session::is_current(generation) {
             let gone = self.gone.borrow();
             if !gone.is_empty() {
-                items.retain(|item| !gone.contains(&item.thumbnail));
+                listing.items.retain(|item| !gone.contains(&grid::family(item)));
             }
             drop(gone);
             self.waits.borrow_mut()[Stage::Gallery as usize] = None;
-            self.gallery.set_items(generation, items);
+            self.gallery.set_items(generation, listing);
             self.update();
             #[cfg(feature = "dev")]
             super::dev::gallery_ready(self);
@@ -627,7 +699,8 @@ impl Shell {
         }
     }
 
-    fn reload(&self) {
+    /// Reads the phone again, and leaves what the status strip says.
+    pub fn reload(&self) {
         if let Some(phone) = session::phone() {
             session::reload(phone, session::generation());
         }
@@ -646,10 +719,12 @@ impl Shell {
         session::phone().is_some()
     }
 
-    /// What is selected in the tab that is showing, as things to delete, and what to call them.
+    /// What is selected in the tab that is showing, as things to delete, and
+    /// what to call them. Of a picture, every version goes: the phone deletes
+    /// them only together.
     fn deletion(&self) -> Option<(Deletion, String)> {
         if !self.gallery.view.isHidden() {
-            let items = self.gallery.selection();
+            let items = self.gallery.versions(&self.gallery.selection());
             let what = grid::what(&items);
             (!items.is_empty()).then_some((Deletion::Gallery(items), what))
         } else if !self.files.view.isHidden() {
@@ -711,6 +786,58 @@ impl Shell {
             return;
         }
         let Some((deletion, what)) = self.deletion() else { return };
+        if let Deletion::Gallery(items) = &deletion {
+            if let Some(why) = why_kept(items) {
+                self.status.say(why);
+                return;
+            }
+        }
+        self.if_unlocked(move |shell| shell.ask_to_delete(deletion, what));
+    }
+
+    /// Goes on with a delete if the phone is unlocked, the only time it may
+    /// happen. If it is locked, nothing is deleted, and a window that has to
+    /// be closed says so.
+    fn if_unlocked(&self, work: impl FnOnce(&Shell) + Send + 'static) {
+        let Some(phone) = self.device.borrow().clone() else { return };
+        self.deleting.set(true);
+        let generation = session::generation();
+        thread::spawn(move || {
+            let locked = session::is_locked(&phone);
+            on_main(move |shell| {
+                if !session::is_current(generation) {
+                    return;
+                }
+                shell.deleting.set(false);
+                if locked == Some(false) {
+                    return work(shell);
+                }
+                shell.status.set_work(None);
+                if locked.is_some() {
+                    shell.say_locked(0, 0);
+                } else {
+                    shell.status.say("The iPhone did not answer. Try again.");
+                }
+            });
+        });
+    }
+
+    fn say_locked(&self, gone: usize, all: usize) {
+        let note = locked_note(gone, all);
+        #[cfg(feature = "dev")]
+        eprintln!("dev: a window about a locked phone: {note}");
+        let alert = NSAlert::new(self.mtm);
+        alert.setAlertStyle(NSAlertStyle::Warning);
+        alert.setMessageText(&ns(&named("Unlock the iPhone to delete")));
+        alert.setInformativeText(&ns(&named(&note)));
+        alert.addButtonWithTitle(&ns("OK"));
+        alert.beginSheetModalForWindow_completionHandler(&self.window, None);
+    }
+
+    fn ask_to_delete(&self, deletion: Deletion, what: String) {
+        if !self.can_delete() {
+            return;
+        }
         let question = delete_question(&what, matches!(deletion, Deletion::Gallery(_)), match &deletion {
             Deletion::Gallery(_) => false,
             Deletion::Files(doomed) => doomed.iter().any(|one| one.is_dir),
@@ -719,6 +846,7 @@ impl Shell {
         // alert was measured at 8 to 10 MB that it never gives back.
         self.status.ask(
             &question,
+            "Delete",
             Box::new(move || {
                 with_shell(|shell| shell.delete(deletion, what));
             }),
@@ -730,34 +858,40 @@ impl Shell {
         if self.deleting.get() || !self.has_phone() {
             return;
         }
-        self.deleting.set(true);
         self.status.clear_note();
-        self.status.set_work(Some(&format!("Deleting {what} from the iPhone…")));
-        match deletion {
-            Deletion::Gallery(items) => self.delete_from_gallery(items, what),
-            Deletion::Files(doomed) => {
-                // The rows are about to go; what is selected is remembered by row.
-                self.files.deselect();
-                files::delete(doomed, what, self.files.generation());
+        self.status.set_work(Some(&deleting(&what, 0, 1)));
+        // Or it was locked in the meantime.
+        self.if_unlocked(move |shell| {
+            shell.deleting.set(true);
+            match deletion {
+                Deletion::Gallery(items) => shell.delete_from_gallery(&items, what),
+                Deletion::Files(doomed) => {
+                    // The rows are about to go; what is selected is remembered by row.
+                    shell.files.deselect();
+                    files::delete(doomed, what, shell.files.generation());
+                }
             }
-        }
+        });
     }
 
-    fn delete_from_gallery(&self, items: Vec<Item>, what: String) {
+    fn delete_from_gallery(&self, items: &[Item], what: String) {
         let generation = session::generation();
-        let gone: HashSet<String> = items.iter().map(|item| item.thumbnail.clone()).collect();
+        let gone: HashSet<Family> = items.iter().map(grid::family).collect();
         #[cfg(feature = "dev")]
         if super::dev::is_sample() {
-            self.gallery_deleted(generation, gone, &what, Ok(camera::Summary { files: items.len(), kept: 0 }));
+            self.gallery_deleted(generation, gone, &what, Ok(Summary { pictures: items.len(), ..Default::default() }));
             return;
         }
-        let wanted = camera::wanted(items.iter().flat_map(|item| item.files.iter()).map(|file| file.path.as_str()));
-        let phone = self.device.borrow().as_ref().map(|device| device.udid.clone());
-        let (Some(phone), false) = (phone, wanted.is_empty()) else {
+        let wanted = Wanted::new(items, &self.gallery.items());
+        let (Some(phone), false) = (self.device.borrow().clone(), wanted.is_empty()) else {
             self.deleted("These items can't be deleted from here.");
             return;
         };
-        camera::delete(self.mtm, &phone, wanted, move |outcome| {
+        let (about, all) = (what.clone(), gone.len());
+        let on_gone = move |gone| {
+            with_shell(|shell| shell.status.set_work(Some(&deleting(&about, gone, all))));
+        };
+        camera::delete(self.mtm, phone, wanted, on_gone, move |outcome| {
             with_shell(|shell| shell.gallery_deleted(generation, gone, &what, outcome));
         });
     }
@@ -770,7 +904,7 @@ impl Shell {
     }
 
     /// The phone answered a delete of gallery items.
-    fn gallery_deleted(&self, generation: u64, gone: HashSet<String>, what: &str, outcome: camera::Outcome) {
+    fn gallery_deleted(&self, generation: u64, gone: HashSet<Family>, what: &str, outcome: camera::Outcome) {
         self.deleting.set(false);
         self.status.set_work(None);
         // Another phone by now, or none: what the window says about that stands.
@@ -778,7 +912,7 @@ impl Shell {
             return;
         }
         let note = match outcome {
-            Ok(summary) if summary.kept == 0 => {
+            Ok(summary) if summary.kept == 0 && summary.missing == 0 => {
                 // The phone said that all of it went, so it leaves the window
                 // now and stays out when the phone is read again.
                 self.gallery.remove(&gone);
@@ -786,12 +920,13 @@ impl Shell {
                 self.update();
                 format!("Deleted {what} from the iPhone.")
             }
-            Ok(summary) => format!(
-                "The iPhone kept {} of {} files. Delete what is left in Photos on the iPhone.",
-                count(summary.kept),
-                count(summary.files)
-            ),
-            Err(reason) => reason,
+            Ok(summary) => not_deleted(summary),
+            Err(Failure::Locked(done)) => {
+                self.say_locked(done, gone.len());
+                self.reload();
+                return;
+            }
+            Err(Failure::Other(reason)) => reason,
         };
         self.status.say(&note);
         self.reload();
@@ -833,7 +968,7 @@ impl Shell {
         panel.setAllowsMultipleSelection(false);
         panel.setPrompt(Some(&ns("Copy")));
         let what = if items.len() == 1 { "1 item".to_string() } else { format!("{} items", count(items.len())) };
-        panel.setMessage(Some(&ns(&format!("Choose where to copy {what} from the iPhone."))));
+        panel.setMessage(Some(&ns(&named(&format!("Choose where to copy {what} from the iPhone.")))));
         #[cfg(feature = "dev")]
         super::dev::start_in(&panel);
         let promises = self.promises.clone();
@@ -859,16 +994,29 @@ impl Shell {
         self.files.target()
     }
 
-    /// The keyboard's way of dropping in: asks for files and copies them into the selected folder.
+    /// Whether the pictures of a phone are what is showing.
+    pub fn shows_gallery(&self) -> bool {
+        self.tab.get() == Tab::Gallery && !self.has_sheet() && self.device.borrow().is_some()
+    }
+
+    /// Whether "Add Files" has somewhere to put them.
+    pub fn can_add(&self) -> bool {
+        !self.has_sheet() && self.add_target().is_some()
+    }
+
+    /// The keyboard's way of dropping in: asks for files and copies them into
+    /// the selected folder.
     pub fn add_files(&self) {
-        let Some((app, folder, node)) = self.add_target() else { return };
-        let generation = self.files.generation();
+        if self.has_sheet() {
+            return;
+        }
+        let Some((app, folder, _)) = self.add_target() else { return };
         let panel = NSOpenPanel::openPanel(self.mtm);
         panel.setCanChooseFiles(true);
         panel.setCanChooseDirectories(true);
         panel.setAllowsMultipleSelection(true);
         panel.setPrompt(Some(&ns("Add")));
-        panel.setMessage(Some(&ns("Choose what to copy to the iPhone.")));
+        panel.setMessage(Some(&ns(&named("Choose what to copy to the iPhone."))));
         #[cfg(feature = "dev")]
         super::dev::start_in(&panel);
         let chosen = panel.clone();
@@ -879,7 +1027,7 @@ impl Shell {
             }
             let paths: Vec<PathBuf> = chosen.URLs().iter().filter_map(|url| url.path()).map(|path| PathBuf::from(path.to_string())).collect();
             if let (false, Some((app, folder))) = (paths.is_empty(), target.borrow_mut().take()) {
-                files::upload(paths, app, folder, node, generation);
+                files::upload(Arrived::here(paths), app, folder);
             }
         });
         panel.beginSheetModalForWindow_completionHandler(&self.window, &handler);
@@ -891,6 +1039,13 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_reason_becomes_a_sentence() {
+        assert_eq!(sentence("the iPhone turned the connection down"), "The iPhone turned the connection down.");
+        assert_eq!(sentence("iPhone gone."), "iPhone gone.");
+        assert_eq!(sentence(""), "");
+    }
+
+    #[test]
     fn a_delete_is_asked_about_with_what_it_can_not_give_back() {
         assert_eq!(delete_question("3 photos", true, false), "Delete 3 photos from the iPhone? This skips Recently Deleted and can't be undone.");
         assert_eq!(
@@ -898,6 +1053,43 @@ mod tests {
             "Delete \u{201c}Trip\u{201d} from the iPhone? A folder goes with everything in it. This can't be undone."
         );
         assert_eq!(delete_question("2 items", false, false), "Delete 2 items from the iPhone? This can't be undone.");
+    }
+
+    #[test]
+    fn a_long_delete_says_how_far_it_has_come() {
+        assert_eq!(deleting("1,200 items", 0, 1), "Deleting 1,200 items from the iPhone…");
+        assert_eq!(deleting("1,200 items", 11, 1200), "Deleting 1,200 items from the iPhone…");
+        assert_eq!(deleting("1,200 items", 599, 1200), "Deleting 1,200 items from the iPhone… 49%");
+        assert_eq!(deleting("1,200 items", 1200, 1200), "Deleting 1,200 items from the iPhone… 100%");
+    }
+
+    #[test]
+    fn a_locked_phone_is_told_of_with_what_was_deleted_before() {
+        assert_eq!(locked_note(0, 1200), "It is locked, so nothing was deleted.");
+        assert_eq!(locked_note(1, 1200), "Only 1 of 1,200 items was deleted before it was locked.");
+        assert_eq!(locked_note(700, 1200), "Only 700 of 1,200 items were deleted before it was locked.");
+    }
+
+    #[test]
+    fn what_is_left_after_a_delete_is_said() {
+        let summary = |pictures, kept, missing| not_deleted(Summary { pictures, kept, missing });
+        assert_eq!(summary(1, 0, 1), "The iPhone did not offer the picture for deleting. Delete it in Photos on the iPhone.");
+        assert_eq!(summary(1500, 0, 1), "The iPhone did not offer 1 of 1,500 pictures for deleting. Delete it in Photos on the iPhone.");
+        assert_eq!(summary(1, 1, 0), "The iPhone kept the picture. Delete it in Photos on the iPhone. With iCloud Photos on, only that works.");
+        assert_eq!(summary(1500, 1200, 3), "The iPhone kept 1,203 of 1,500 pictures. Delete them in Photos on the iPhone. With iCloud Photos on, only that works.");
+    }
+
+    #[test]
+    fn pictures_outside_the_camera_folders_are_kept_with_a_reason() {
+        let item = |path: &str| {
+            let file = lug::gallery::File { path: path.to_string(), name: "IMG_0001.HEIC".to_string(), size: 1, fingerprint: None };
+            Item::new(lug::gallery::Kind::Photo, 0.0, vec![file])
+        };
+        let camera = item("/DCIM/102APPLE/IMG_0001.HEIC");
+        let edited = item("/PhotoData/Mutations/DCIM/102APPLE/IMG_0001/Adjustments/FullSizeRender.heic");
+        assert_eq!(why_kept(&[camera.clone(), edited]), None);
+        assert!(why_kept(&[camera.clone(), item("/PhotoData/Sync/100SYNCD/IMG_0001.JPG")]).is_some_and(|why| why.contains("sync")));
+        assert!(why_kept(&[camera, item("/PhotoData/CPLAssets/group1/IMG_0001.HEIC")]).is_some_and(|why| why.contains("iCloud")));
     }
 
     /// What two displays show: the main one, and one to its left with a menu bar.

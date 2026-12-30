@@ -1,19 +1,21 @@
-//! The gallery: a grid of the phone's photos and videos. Items are dragged
-//! out of it; nothing can be dropped in, because the phone takes new photos
-//! only through its own apps.
+//! The gallery: the phone's photos and videos, as a grid of pictures or as a
+//! list, with one place for each file. A picture that was edited on the
+//! phone has two, its original and the edited version, and each says which it
+//! is. Items are dragged out of it; what is dropped on it lands in the view
+//! that holds it: see `incoming`.
 
 use super::picture::Picture;
 use super::promise::Source;
 use super::shell::Shell;
-use super::{bytes, centred, count, date_text, decorative, is_delete_key, ns, seen_width, session, thumbs, type_identifier, with_shell, Look};
-use lug::gallery::{self, Arrangement, Item, Kind, Show, Sort};
+use super::{bytes, centred, count, date_text, decorative, is_arrow_key, is_delete_key, named, ns, picture_view, seen_width, select_first, session, thumbs, type_identifier, with_shell, Look};
+use lug::gallery::{self, Arrangement, Item, Kind, Listing, Show, Sort, Version};
 use objc2::rc::{Allocated, Retained};
 use objc2::runtime::ProtocolObject;
 use objc2::{define_class, msg_send, sel, ClassType, DefinedClass, MainThreadMarker, MainThreadOnly, Message};
 use objc2_app_kit::{
     NSAccessibility, NSAccessibilityImageRole, NSAutoresizingMaskOptions, NSCollectionView, NSCollectionViewDataSource,
     NSCollectionViewDelegate, NSCollectionViewDelegateFlowLayout, NSCollectionViewFlowLayout, NSCollectionViewItem, NSCollectionViewLayout,
-    NSCollectionViewScrollPosition, NSColor, NSColorSpace, NSControl, NSControlTextEditingDelegate, NSDragOperation, NSEvent, NSFont,
+    NSCollectionViewScrollPosition, NSColor, NSColorSpace, NSControl, NSControlTextEditingDelegate, NSDragOperation, NSDraggingSession, NSEvent, NSFont,
     NSFontWeightRegular, NSFontWeightSemibold, NSImage, NSImageView, NSIndexPathNSCollectionViewAdditions, NSLineBreakMode, NSMenu,
     NSMenuDelegate, NSPasteboardWriting, NSResponder, NSScrollView, NSTableCellView, NSTableColumn, NSTableRowView, NSTableView,
     NSTableViewColumnAutoresizingStyle, NSTableViewDataSource, NSTableViewDelegate, NSTextAlignment, NSTextField,
@@ -52,7 +54,10 @@ const DATE: &str = "date";
 #[derive(Default)]
 pub struct CellIvars {
     picture: OnceCell<Retained<NSView>>,
+    /// The length of a video, at the bottom right.
     badge: OnceCell<Retained<NSTextField>>,
+    /// Which of two versions of a picture it is, at the bottom left.
+    version: OnceCell<Retained<NSTextField>>,
     live: OnceCell<Retained<NSImageView>>,
 }
 
@@ -95,28 +100,18 @@ define_class!(
             }
             root.addSubview(&picture);
 
-            let badge = NSTextField::labelWithString(&ns(""), mtm);
-            badge.setFont(Some(&NSFont::monospacedDigitSystemFontOfSize_weight(10.5, unsafe { NSFontWeightSemibold })));
-            badge.setTextColor(Some(&grey(1.0, 1.0)));
-            badge.setAlignment(NSTextAlignment::Center);
-            badge.setDrawsBackground(true);
-            badge.setBackgroundColor(Some(&grey(0.0, 0.55)));
-            badge.setWantsLayer(true);
-            if let Some(layer) = badge.layer() {
-                layer.setCornerRadius(4.0);
-                layer.setMasksToBounds(true);
-            }
-            badge.setHidden(true);
+            let badge = mark(mtm);
             root.addSubview(&badge);
+            let version = mark(mtm);
+            root.addSubview(&version);
 
             let symbol = NSImage::imageWithSystemSymbolName_accessibilityDescription(&ns("livephoto"), None);
-            let live = NSImageView::initWithFrame(NSImageView::alloc(mtm), NSRect::new(NSPoint::new(INSET + 5.0, CELL - INSET - 21.0), NSSize::new(16.0, 16.0)));
+            let live = picture_view(mtm, NSRect::new(NSPoint::new(INSET + 5.0, CELL - INSET - 21.0), NSSize::new(16.0, 16.0)));
             live.setImage(symbol.as_deref());
             live.setContentTintColor(Some(&grey(1.0, 1.0)));
             live.setHidden(true);
-            // What the mark and the badge say is part of the cell's own label.
+            // What the marks say is part of the cell's own label.
             decorative(&live);
-            decorative(&badge);
             root.setAccessibilityElement(true);
             // SAFETY: the role is a constant string exported by AppKit.
             root.setAccessibilityRole(Some(unsafe { NSAccessibilityImageRole }));
@@ -126,6 +121,7 @@ define_class!(
             let ivars = self.ivars();
             let _ = ivars.picture.set(picture);
             let _ = ivars.badge.set(badge);
+            let _ = ivars.version.set(version);
             let _ = ivars.live.set(live);
         }
 
@@ -151,6 +147,37 @@ define_class!(
 /// to build conversion tables for.
 fn grey(white: f64, alpha: f64) -> Retained<NSColor> {
     NSColor::colorWithSRGBRed_green_blue_alpha(white, white, white, alpha)
+}
+
+/// A few pale letters on a dark ground, to lie on a picture. Hidden until there is something to say.
+fn mark(mtm: MainThreadMarker) -> Retained<NSTextField> {
+    let mark = NSTextField::labelWithString(&ns(""), mtm);
+    // SAFETY: the weight is a constant exported by AppKit.
+    mark.setFont(Some(&NSFont::monospacedDigitSystemFontOfSize_weight(10.5, unsafe { NSFontWeightSemibold })));
+    mark.setTextColor(Some(&grey(1.0, 1.0)));
+    mark.setAlignment(NSTextAlignment::Center);
+    mark.setDrawsBackground(true);
+    mark.setBackgroundColor(Some(&grey(0.0, 0.55)));
+    mark.setWantsLayer(true);
+    if let Some(layer) = mark.layer() {
+        layer.setCornerRadius(4.0);
+        layer.setMasksToBounds(true);
+    }
+    mark.setHidden(true);
+    decorative(&mark);
+    mark
+}
+
+/// Makes a mark say `text`, in the lower right corner of the picture or in the lower left one.
+fn set_mark(mark: Option<&Retained<NSTextField>>, text: Option<&str>, right: bool) {
+    let Some(mark) = mark else { return };
+    mark.setHidden(text.is_none());
+    let Some(text) = text else { return };
+    mark.setStringValue(&ns(text));
+    mark.sizeToFit();
+    let width = mark.frame().size.width + 6.0;
+    let x = if right { CELL - INSET - 5.0 - width } else { INSET + 5.0 };
+    mark.setFrame(NSRect::new(NSPoint::new(x, INSET + 5.0), NSSize::new(width, 16.0)));
 }
 
 /// The space left and right of the grid in a view of `width`, so that as
@@ -186,15 +213,77 @@ fn spoken(seconds: f64) -> String {
     }
 }
 
-/// What VoiceOver says for an item: `Video IMG_0001.MOV, 1 minute 41 seconds`.
-fn spoken_name(item: &Item) -> String {
-    let kind = match item.kind {
+fn kind_word(kind: Kind) -> &'static str {
+    match kind {
         Kind::Photo => "Photo",
         Kind::Video => "Video",
         Kind::Live => "Live Photo",
+    }
+}
+
+/// What is said of an item of which there is another version.
+fn version_word(version: Version) -> Option<&'static str> {
+    match version {
+        Version::Only => None,
+        Version::Original => Some("Original"),
+        Version::Edited => Some("Edited"),
+    }
+}
+
+/// The name an item is shown by. A Live Photo is two files, and both are
+/// named: `IMG_0001.HEIC + MOV`.
+fn shown_name(item: &Item) -> String {
+    let others = item.files.iter().skip(1).map(|file| match file.name.rsplit_once('.') {
+        Some((_, extension)) => format!(" + {extension}"),
+        None => format!(" + {}", file.name),
+    });
+    std::iter::once(item.name.clone()).chain(others).collect()
+}
+
+/// What VoiceOver says for an item: `Video IMG_0001.MOV, original, 1 minute 41 seconds`.
+fn spoken_name(item: &Item) -> String {
+    let mut said = format!("{} {}", kind_word(item.kind), item.name);
+    if let Some(version) = version_word(item.version) {
+        said.push_str(&format!(", {}", version.to_lowercase()));
+    }
+    if item.kind == Kind::Video && item.duration > 0.0 {
+        said.push_str(&format!(", {}", spoken(item.duration)));
+    }
+    if item.hidden {
+        said.push_str(", hidden");
+    }
+    said
+}
+
+/// What a picture's tip says under its name: `Video, edited on the iPhone, 510.9 MB`.
+fn about(item: &Item) -> String {
+    let version = match item.version {
+        Version::Only => "",
+        Version::Original => ", the original",
+        Version::Edited => ", edited on the iPhone",
     };
-    let length = if item.kind == Kind::Video && item.duration > 0.0 { format!(", {}", spoken(item.duration)) } else { String::new() };
-    format!("{kind} {}{length}", item.name)
+    let hidden = if item.hidden { ", hidden" } else { "" };
+    format!("{}{version}{hidden}, {}", kind_word(item.kind), bytes(item.size()))
+}
+
+/// Says at the end of a row's name which of two versions of a picture it is,
+/// and gives the name what room is left.
+fn show_version(cell: &NSView, name: &NSTextField, version: Version) {
+    let Some(label) = cell.subviews().lastObject().and_then(|view| view.downcast::<NSTextField>().ok()) else { return };
+    let word = version_word(version);
+    label.setHidden(word.is_none());
+    let width = cell.bounds().size.width;
+    let mut taken = 0.0;
+    if let Some(word) = word {
+        label.setStringValue(&ns(word));
+        label.sizeToFit();
+        let wide = label.frame().size.width;
+        label.setFrame(NSRect::new(NSPoint::new(width - wide - 2.0, (ROW - 14.0) / 2.0), NSSize::new(wide, 14.0)));
+        taken = wide + 10.0;
+    }
+    let mut frame = name.frame();
+    frame.size.width = (width - frame.origin.x - taken).max(0.0);
+    name.setFrame(frame);
 }
 
 /// Puts a picture, or none, in the small square at the start of a row of the list.
@@ -222,24 +311,12 @@ impl Cell {
     /// Makes the cell show `item`.
     fn show(&self, item: &Item, picture: Option<&Picture>) {
         let view = self.view();
-        let kind = match item.kind {
-            Kind::Photo => "Photo",
-            Kind::Video => "Video",
-            Kind::Live => "Live Photo",
-        };
-        view.setToolTip(Some(&ns(&format!("{}\n{kind}, {}", item.name, bytes(item.size())))));
+        view.setToolTip(Some(&ns(&format!("{}\n{}", shown_name(item), named(&about(item))))));
         view.setAccessibilityLabel(Some(&ns(&spoken_name(item))));
         let ivars = self.ivars();
-        if let Some(badge) = ivars.badge.get() {
-            badge.setHidden(item.kind != Kind::Video);
-            if item.kind == Kind::Video {
-                let text = if item.duration > 0.0 { clock(item.duration) } else { "Video".to_string() };
-                badge.setStringValue(&ns(&text));
-                badge.sizeToFit();
-                let width = badge.frame().size.width + 6.0;
-                badge.setFrame(NSRect::new(NSPoint::new(CELL - INSET - 5.0 - width, INSET + 5.0), NSSize::new(width, 16.0)));
-            }
-        }
+        let length = (item.kind == Kind::Video).then(|| if item.duration > 0.0 { clock(item.duration) } else { "Video".to_string() });
+        set_mark(ivars.badge.get(), length.as_deref(), true);
+        set_mark(ivars.version.get(), version_word(item.version), false);
         if let Some(live) = ivars.live.get() {
             live.setHidden(item.kind != Kind::Live);
         }
@@ -269,6 +346,8 @@ define_class!(
         fn key_down(&self, event: &NSEvent) {
             if is_delete_key(event) {
                 with_shell(Shell::delete_selection);
+            } else if is_arrow_key(event) && self.selectionIndexPaths().is_empty() {
+                select_first(self);
             } else {
                 // SAFETY: the superclass handles every other key, as it would without this class.
                 let _: () = unsafe { msg_send![super(self), keyDown: event] };
@@ -351,6 +430,8 @@ struct Shown {
     all: Arc<Vec<Item>>,
     /// The places in `all` of the items on show, in the order they are shown in.
     order: Vec<usize>,
+    /// How many are left out only because they are in the Hidden album.
+    concealed: usize,
 }
 
 impl Shown {
@@ -378,19 +459,60 @@ fn count_text(show: Show, n: usize) -> String {
     }
 }
 
-/// What a selection is called when it is asked whether to delete it, and
-/// when it is gone: `“IMG_0001.HEIC”`, `3 photos`, `2 videos`, `5 items`.
-pub fn what(items: &[Item]) -> String {
-    if let [only] = items {
-        return format!("“{}”", only.name);
+/// The count, and what is not in it: nothing on the phone is passed over without a word.
+fn whole_count(shown: String, concealed: usize, elsewhere: usize, is_plain: bool) -> String {
+    let mut text = shown;
+    if concealed > 0 {
+        text.push_str(&format!(", {} hidden", count(concealed)));
     }
-    let videos = items.iter().filter(|item| item.kind == Kind::Video).count();
+    if elsewhere > 0 {
+        text.push_str(&format!(", {} only in iCloud", count(elsewhere)));
+    }
+    if is_plain {
+        text.push_str(". This iPhone's photo library could not be read: hidden and deleted photos may be among them");
+    }
+    text
+}
+
+/// What pictures are called when it is asked whether to delete them, and
+/// when they are gone: `“IMG_0001.HEIC”`, `3 photos`, `2 videos`, `5 items`.
+/// `items` holds every version of each of them, which go together, and the
+/// words say so.
+pub fn what(items: &[Item]) -> String {
+    let mut pictures: HashMap<(&str, &str), bool> = HashMap::new();
+    for item in items {
+        *pictures.entry(item.family()).or_default() |= item.kind == Kind::Video;
+    }
+    let edited = items.iter().any(|item| item.version == Version::Edited);
+    if pictures.len() == 1 {
+        let main = items.iter().find(|item| item.version != Version::Edited).or(items.first()).map_or("", |item| &item.name);
+        let rest = match items {
+            [_] => "",
+            [_, _] if edited => " and its edited version",
+            _ => " and its other versions",
+        };
+        return format!("“{main}”{rest}");
+    }
+    let videos = pictures.values().filter(|&&is_video| is_video).count();
     let noun = match videos {
         0 => "photos",
-        n if n == items.len() => "videos",
+        n if n == pictures.len() => "videos",
         _ => "items",
     };
-    format!("{} {noun}", count(items.len()))
+    let rest = match (edited, items.len() > pictures.len()) {
+        (true, _) => " with their originals and edited versions",
+        (false, true) => " with all their versions",
+        (false, false) => "",
+    };
+    format!("{} {noun}{rest}", count(pictures.len()))
+}
+
+/// The folder and the name of the picture an item is a version of.
+pub type Family = (String, String);
+
+pub fn family(item: &Item) -> Family {
+    let (folder, stem) = item.family();
+    (folder.to_string(), stem.to_string())
 }
 
 /// The numbers the menu items that arrange the gallery carry as their tags.
@@ -404,6 +526,8 @@ pub mod choice {
     /// The direction the order starts in: newest, A, largest first.
     pub const FORWARD: isize = 21;
     pub const REVERSED: isize = 22;
+    /// Also what is in the Hidden album, or not.
+    pub const HIDDEN: isize = 31;
 }
 
 /// The arrangement after the menu item with `tag` was chosen.
@@ -420,6 +544,7 @@ pub fn chosen(tag: isize, now: Arrangement) -> Arrangement {
         choice::SIZE => sort(Sort::Size),
         choice::FORWARD => Arrangement { ascending: now.sort.starts_ascending(), ..now },
         choice::REVERSED => Arrangement { ascending: !now.sort.starts_ascending(), ..now },
+        choice::HIDDEN => Arrangement { hidden: !now.hidden, ..now },
         _ => now,
     }
 }
@@ -436,6 +561,7 @@ pub fn is_chosen(tag: isize, arrangement: Arrangement) -> bool {
         choice::SIZE => arrangement.sort == Sort::Size,
         choice::FORWARD => forward,
         choice::REVERSED => !forward,
+        choice::HIDDEN => arrangement.hidden,
         _ => false,
     }
 }
@@ -478,6 +604,7 @@ fn words(arrangement: Arrangement) -> (&'static str, &'static str) {
 }
 
 /// The arrangement remembered as these words; anything else is the usual one.
+/// That hidden items were shown is not remembered: each launch starts without them.
 fn from_words(show: Option<&str>, sort: Option<&str>, ascending: Option<bool>) -> Arrangement {
     let usual = Arrangement::default();
     let show = match show {
@@ -490,7 +617,7 @@ fn from_words(show: Option<&str>, sort: Option<&str>, ascending: Option<bool>) -
         Some("size") => Sort::Size,
         _ => usual.sort,
     };
-    Arrangement { show, sort, ascending: ascending.unwrap_or(sort.starts_ascending()) }
+    Arrangement { show, sort, ascending: ascending.unwrap_or(sort.starts_ascending()), hidden: false }
 }
 
 fn remembered() -> Arrangement {
@@ -528,6 +655,10 @@ pub struct Ivars {
     asked: RefCell<HashSet<usize>>,
     /// Items the phone has no picture for.
     blank: RefCell<HashSet<usize>>,
+    /// How many photos and videos are not on the phone but in iCloud.
+    elsewhere: StdCell<usize>,
+    /// Whether the phone's photo library could not be read.
+    is_plain: StdCell<bool>,
 }
 
 define_class!(
@@ -582,6 +713,11 @@ define_class!(
             self.writer_for(index_path.item() as usize)
         }
 
+        #[unsafe(method(collectionView:draggingSession:willBeginAtPoint:forItemsAtIndexPaths:))]
+        fn drag_begins(&self, _view: &NSCollectionView, _session: &NSDraggingSession, _at: NSPoint, _paths: &NSSet<NSIndexPath>) {
+            with_shell(|shell| shell.promises.drag_began());
+        }
+
         #[unsafe(method(collectionView:didEndDisplayingItem:forRepresentedObjectAtIndexPath:))]
         fn left_the_screen(&self, _view: &NSCollectionView, _item: &NSCollectionViewItem, index_path: &NSIndexPath) {
             // A picture nobody is looking at any more need not be fetched.
@@ -611,6 +747,11 @@ define_class!(
         #[unsafe(method_id(tableView:pasteboardWriterForRow:))]
         fn row_writer(&self, _table: &NSTableView, row: NSInteger) -> Option<Retained<ProtocolObject<dyn NSPasteboardWriting>>> {
             self.writer_for(row as usize)
+        }
+
+        #[unsafe(method(tableView:draggingSession:willBeginAtPoint:forRowIndexes:))]
+        fn row_drag_begins(&self, _table: &NSTableView, _session: &NSDraggingSession, _at: NSPoint, _rows: &NSIndexSet) {
+            with_shell(|shell| shell.promises.drag_began());
         }
 
         /// A click on a column's heading orders the gallery by it; another one turns the order round.
@@ -668,6 +809,8 @@ impl Controller {
             pictures: RefCell::new(HashMap::new()),
             asked: RefCell::new(HashSet::new()),
             blank: RefCell::new(HashSet::new()),
+            elsewhere: StdCell::new(0),
+            is_plain: StdCell::new(false),
         });
         // SAFETY: NSObject's `init` is the designated initializer of the superclass.
         unsafe { msg_send![super(this), init] }
@@ -705,7 +848,7 @@ impl Controller {
             return;
         }
         if ivars.asked.borrow_mut().insert(index) {
-            thumbs::want(ivars.generation.get(), index, &item.thumbnail);
+            thumbs::want(ivars.generation.get(), index, &item.thumbnail());
         }
     }
 
@@ -754,8 +897,9 @@ impl Controller {
         let text = unsafe { cell.textField() }?;
         match column.as_str() {
             NAME => {
-                text.setStringValue(&ns(&item.name));
+                text.setStringValue(&ns(&shown_name(item)));
                 text.setAccessibilityLabel(Some(&ns(&spoken_name(item))));
+                show_version(&cell, &text, item.version);
                 show_thumb(&cell, self.ivars().pictures.borrow().get(&index));
                 self.ask(index, item);
             }
@@ -809,6 +953,16 @@ impl Controller {
         cell.addSubview(&text);
         // SAFETY: the text field is a subview of the cell.
         unsafe { cell.setTextField(Some(&text)) };
+        if identifier == NAME {
+            // The label for the version is the cell's last subview: `show_version` finds it there.
+            let version = NSTextField::labelWithString(&ns(""), mtm);
+            version.setFont(Some(&NSFont::systemFontOfSize(NSFont::smallSystemFontSize())));
+            version.setTextColor(Some(&NSColor::secondaryLabelColor()));
+            version.setAutoresizingMask(NSAutoresizingMaskOptions::ViewMinXMargin | middle);
+            version.setHidden(true);
+            decorative(&version);
+            cell.addSubview(&version);
+        }
         cell
     }
 }
@@ -1045,13 +1199,26 @@ impl Gallery {
         self.controller.ivars().shown.borrow().len()
     }
 
-    /// Takes the items whose `thumbnail` is in `gone` out of the gallery.
-    pub fn remove(&self, gone: &HashSet<String>) {
+    /// Takes every version of the pictures in `gone` out of the gallery.
+    pub fn remove(&self, gone: &HashSet<Family>) {
         let all = self.controller.ivars().shown.borrow().all.clone();
-        let left: Vec<Item> = all.iter().filter(|item| !gone.contains(&item.thumbnail)).cloned().collect();
+        let left: Vec<Item> = all.iter().filter(|item| !gone.contains(&family(item))).cloned().collect();
         if left.len() != all.len() {
             self.show(Arc::new(left), true);
         }
+    }
+
+    /// Every version of the pictures these items are of, also the versions
+    /// that are not on show: the phone deletes them only together.
+    pub fn versions(&self, items: &[Item]) -> Vec<Item> {
+        let families: HashSet<(&str, &str)> = items.iter().map(Item::family).collect();
+        let shown = self.controller.ivars().shown.borrow().clone();
+        shown.all.iter().filter(|item| families.contains(&item.family())).cloned().collect()
+    }
+
+    /// How many items are left out because they are in the Hidden album.
+    pub fn concealed(&self) -> usize {
+        self.controller.ivars().shown.borrow().concealed
     }
 
     /// How many items the phone's gallery holds, on show or not.
@@ -1081,13 +1248,15 @@ impl Gallery {
     }
 
     /// Shows the gallery of the phone attached as `generation`.
-    pub fn set_items(&self, generation: u64, items: Vec<Item>) {
+    pub fn set_items(&self, generation: u64, listing: Listing) {
         let ivars = self.controller.ivars();
+        ivars.elsewhere.set(listing.elsewhere);
+        ivars.is_plain.set(listing.is_plain);
         // The same phone, read again.
         let again = generation != 0 && generation == ivars.generation.get();
         ivars.generation.set(generation);
         self.loaded.set(true);
-        self.show(Arc::new(items), again);
+        self.show(Arc::new(listing.items), again);
     }
 
     /// Puts `all` on show, arranged. With `keep`, the pictures that are here
@@ -1101,16 +1270,18 @@ impl Gallery {
         if keep {
             for (index, picture) in ivars.pictures.borrow_mut().drain() {
                 if let Some(item) = old.get(index) {
-                    kept.insert(item.thumbnail.clone(), picture);
+                    kept.insert(item.id().to_string(), picture);
                 }
             }
-            selected = self.selected_indexes().into_iter().filter_map(|index| old.get(index)).map(|item| item.thumbnail.clone()).collect();
+            selected = self.selected_indexes().into_iter().filter_map(|index| old.get(index)).map(|item| item.id().to_string()).collect();
         }
-        let order = gallery::arrange(&all, ivars.arrangement.get());
-        let shown = Arc::new(Shown { all, order });
-        let pictures = (0..shown.len()).filter_map(|index| Some((index, kept.remove(&shown.get(index)?.thumbnail)?))).collect();
+        let arrangement = ivars.arrangement.get();
+        let order = gallery::arrange(&all, arrangement);
+        let concealed = if arrangement.hidden { 0 } else { all.iter().filter(|item| item.hidden && arrangement.show.takes(item.kind)).count() };
+        let shown = Arc::new(Shown { all, order, concealed });
+        let pictures = (0..shown.len()).filter_map(|index| Some((index, kept.remove(shown.get(index)?.id())?))).collect();
         let indexes: Vec<usize> = (0..shown.len())
-            .filter(|&index| !selected.is_empty() && shown.get(index).is_some_and(|item| selected.contains(&item.thumbnail)))
+            .filter(|&index| !selected.is_empty() && shown.get(index).is_some_and(|item| selected.contains(item.id())))
             .collect();
         *ivars.shown.borrow_mut() = shown;
         *ivars.pictures.borrow_mut() = pictures;
@@ -1125,7 +1296,7 @@ impl Gallery {
 
     /// The phone is gone.
     pub fn clear(&self) {
-        self.set_items(0, Vec::new());
+        self.set_items(0, Listing::default());
         self.loaded.set(false);
     }
 
@@ -1135,8 +1306,7 @@ impl Gallery {
         self.selected_indexes().into_iter().filter_map(|index| shown.get(index).cloned()).collect()
     }
 
-    /// Every item, for the self-test.
-    #[cfg(feature = "dev")]
+    /// Every item the phone's gallery holds, on show or not.
     pub fn items(&self) -> Arc<Vec<Item>> {
         self.controller.ivars().shown.borrow().all.clone()
     }
@@ -1152,7 +1322,9 @@ impl Gallery {
     pub fn summary(&self) -> String {
         let selection = self.selection();
         if selection.is_empty() {
-            count_text(self.arrangement().show, self.len())
+            let ivars = self.controller.ivars();
+            let text = count_text(self.arrangement().show, self.len());
+            whole_count(text, self.concealed(), ivars.elsewhere.get(), ivars.is_plain.get())
         } else {
             let size: u64 = selection.iter().map(Item::size).sum();
             format!("{} of {} selected, {}", count(selection.len()), count(self.len()), bytes(size))
@@ -1189,7 +1361,7 @@ impl Gallery {
             return;
         }
         // A refresh may have moved the items since the picture was asked for.
-        if ivars.shown.borrow().get(index).is_none_or(|item| item.thumbnail != thumbnail) {
+        if ivars.shown.borrow().get(index).is_none_or(|item| item.thumbnail() != thumbnail) {
             return;
         }
         ivars.asked.borrow_mut().remove(&index);
@@ -1245,8 +1417,22 @@ mod tests {
         assert_eq!(side_margin(100.0), 0.0);
     }
 
+    fn file(path: &str, name: &str) -> gallery::File {
+        gallery::File { path: path.to_string(), name: name.to_string(), size: 1_500_000, fingerprint: None }
+    }
+
     fn sample(name: &str, kind: Kind) -> Item {
-        Item { name: name.into(), kind, taken: 0.0, duration: 0.0, thumbnail: name.into(), files: Vec::new() }
+        Item::new(kind, 0.0, vec![file(&format!("/DCIM/102APPLE/{name}"), name)])
+    }
+
+    /// The original and the edited version of a video, `IMG_<number>.MOV`.
+    fn two_versions(number: &str) -> (Item, Item) {
+        let mut original = sample(&format!("IMG_{number}.MOV"), Kind::Video);
+        original.version = Version::Original;
+        let path = format!("/PhotoData/Mutations/DCIM/102APPLE/IMG_{number}/Adjustments/FullSizeRender.mov");
+        let mut edited = Item::new(Kind::Video, 0.0, vec![file(&path, &format!("IMG_E{number}.MOV"))]);
+        edited.version = Version::Edited;
+        (original, edited)
     }
 
     #[test]
@@ -1256,8 +1442,47 @@ mod tests {
         let video = sample("IMG_0003.MOV", Kind::Video);
         assert_eq!(what(&[photo.clone()]), "“IMG_0001.HEIC”");
         assert_eq!(what(&[photo.clone(), live.clone()]), "2 photos");
-        assert_eq!(what(&[video.clone(), video.clone()]), "2 videos");
+        assert_eq!(what(&[video.clone(), sample("IMG_0004.MOV", Kind::Video)]), "2 videos");
         assert_eq!(what(&[photo, live, video]), "3 items");
+    }
+
+    #[test]
+    fn the_versions_of_a_picture_are_counted_as_the_one_picture_they_are() {
+        let (original, edited) = two_versions("0003");
+        // In whichever order they are listed, the original gives the name.
+        assert_eq!(what(&[edited.clone(), original.clone()]), "“IMG_0003.MOV” and its edited version");
+        assert_eq!(what(&[original.clone(), edited.clone(), sample("IMG_0004.MOV", Kind::Video)]), "2 videos with their originals and edited versions");
+        let pair = [sample("IMG_0005.DNG", Kind::Photo), sample("IMG_0005.JPG", Kind::Photo)];
+        assert_eq!(what(&pair), "“IMG_0005.DNG” and its other versions");
+        let [raw, jpeg] = pair;
+        assert_eq!(what(&[raw, jpeg, sample("IMG_0006.HEIC", Kind::Photo)]), "2 photos with all their versions");
+        assert_eq!(family(&original), family(&edited));
+        assert_ne!(family(&original), family(&two_versions("0004").1));
+    }
+
+    #[test]
+    fn an_item_says_which_version_it_is_and_what_files_it_has() {
+        let (mut original, edited) = two_versions("0003");
+        original.duration = 101.0;
+        assert_eq!(spoken_name(&original), "Video IMG_0003.MOV, original, 1 minute 41 seconds");
+        assert_eq!(about(&original), "Video, the original, 1.5 MB");
+        assert_eq!(about(&edited), "Video, edited on the iPhone, 1.5 MB");
+        let files = vec![file("/DCIM/102APPLE/IMG_0002.HEIC", "IMG_0002.HEIC"), file("/DCIM/102APPLE/IMG_0002.MOV", "IMG_0002.MOV")];
+        let mut live = Item::new(Kind::Live, 0.0, files);
+        live.hidden = true;
+        assert_eq!(shown_name(&live), "IMG_0002.HEIC + MOV");
+        assert_eq!(spoken_name(&live), "Live Photo IMG_0002.HEIC, hidden");
+        assert_eq!(about(&live), "Live Photo, hidden, 3 MB");
+        assert_eq!(shown_name(&original), "IMG_0003.MOV");
+    }
+
+    #[test]
+    fn what_is_not_shown_is_counted() {
+        let text = |concealed, elsewhere, is_plain| whole_count("12 items".to_string(), concealed, elsewhere, is_plain);
+        assert_eq!(text(0, 0, false), "12 items");
+        assert_eq!(text(3, 0, false), "12 items, 3 hidden");
+        assert_eq!(text(3, 40, false), "12 items, 3 hidden, 40 only in iCloud");
+        assert!(text(0, 0, true).starts_with("12 items. This iPhone's photo library could not be read"));
     }
 
     #[test]
@@ -1280,6 +1505,10 @@ mod tests {
         let videos = Arrangement { show: Show::Videos, ..usual };
         assert_eq!(chosen(choice::SIZE, videos).show, Show::Videos);
         assert_eq!(chosen(99, usual), usual);
+        // Showing hidden items as well is a switch of its own.
+        let all = chosen(choice::HIDDEN, videos);
+        assert!(all.hidden && is_chosen(choice::HIDDEN, all) && all.show == Show::Videos);
+        assert_eq!(chosen(choice::HIDDEN, all), videos);
     }
 
     #[test]
@@ -1311,7 +1540,7 @@ mod tests {
         for show in [Show::All, Show::Photos, Show::Videos] {
             for sort in [Sort::Date, Sort::Name, Sort::Size] {
                 for ascending in [false, true] {
-                    let arrangement = Arrangement { show, sort, ascending };
+                    let arrangement = Arrangement { show, sort, ascending, hidden: false };
                     let (show_word, sort_word) = words(arrangement);
                     assert_eq!(from_words(Some(show_word), Some(sort_word), Some(ascending)), arrangement);
                 }

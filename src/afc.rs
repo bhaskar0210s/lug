@@ -3,17 +3,34 @@
 //! documents).
 
 use crate::tls::Stream;
-use crate::{Error, Result};
+use crate::{digest, Error, Result};
+use std::collections::VecDeque;
 use std::io::{Read, Write};
+use std::sync::Arc;
+
+#[cfg(any(test, feature = "dev"))]
+pub mod standin;
 
 const MAGIC: &[u8; 8] = b"CFA6LPAA";
 const HEADER: usize = 40;
 /// The largest reply other than file data: a folder listing.
 const MAX_REPLY: usize = 64 << 20;
-/// How much file data is asked for, or sent, in one exchange. Measured over
-/// a USB 2 cable: 64 KiB gives 24 MB/s, 1 MiB 38 MB/s, 4 MiB 39 MB/s, and
-/// larger requests gain next to nothing.
-pub const CHUNK: usize = 4 << 20;
+/// How much file data one request carries. With `AHEAD` requests under way,
+/// 1 MiB is as fast as 4 MiB over a USB 3 cable.
+pub const CHUNK: usize = 1 << 20;
+/// How many requests for file data are under way at once on a connection.
+/// The phone then has the next one at hand when it is done with the last.
+/// Measured over a USB 3 cable: 149 MB/s with one, 347 with two, and no
+/// more with three.
+const AHEAD: usize = 2;
+/// How many questions about files are sent before their answers are read.
+/// Both have to fit in the buffers between here and the phone.
+const QUESTIONS: usize = 64;
+/// How many checksums are asked for over one connection. For each the phone's
+/// service opens the file and never closes it (seen on iPadOS 27.3); after
+/// 4,854 of them it could not open another. Apps' documents have a service of
+/// their own for every connection, so there it is over when that is closed.
+const CHECKSUMS: usize = 1_000;
 
 mod op {
     pub const STATUS: u64 = 0x01;
@@ -27,15 +44,19 @@ mod op {
     pub const FILE_OPEN_RESULT: u64 = 0x0E;
     pub const FILE_READ: u64 = 0x0F;
     pub const FILE_WRITE: u64 = 0x10;
+    pub const FILE_SEEK: u64 = 0x11;
     pub const FILE_CLOSE: u64 = 0x14;
     pub const RENAME_PATH: u64 = 0x18;
     pub const SET_FILE_TIME: u64 = 0x1E;
+    pub const CHECKSUM_OF_RANGE: u64 = 0x1F;
 }
 
 /// How a file is opened.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Mode {
     Read = 1,
+    /// Creates the file when it is not there, and leaves what is in it.
+    Update = 2,
     /// Creates the file, or empties it when it exists.
     Write = 3,
 }
@@ -51,11 +72,19 @@ pub struct Info {
     pub created: u64,
 }
 
+/// The status for a service that has as many files open as it can have.
+pub const NO_RESOURCES: u64 = 3;
+/// The status for a phone that is full.
+pub const NO_SPACE: u64 = 18;
+/// The status for a name that is in use.
+pub const EXISTS: u64 = 16;
+
 /// What the status numbers mean.
 pub fn status_name(code: u64) -> &'static str {
     match code {
         0 => "no error",
         2 => "the request was not understood",
+        NO_RESOURCES => "too many files are open",
         4 => "read error",
         5 => "write error",
         7 => "invalid argument",
@@ -65,9 +94,9 @@ pub fn status_name(code: u64) -> &'static str {
         11 => "the service is not connected",
         12 => "timed out",
         15 => "not supported",
-        16 => "it already exists",
+        EXISTS => "it already exists",
         17 => "it is busy",
-        18 => "no space left on the iPhone",
+        NO_SPACE => "no space left on the iPhone",
         20 => "input/output error",
         33 => "the folder is not empty",
         _ => "unknown error",
@@ -150,11 +179,52 @@ fn parse_names(payload: &[u8]) -> Vec<String> {
 pub struct Afc {
     stream: Stream,
     packet: u64,
+    /// How many files it left open on the phone.
+    checksums: usize,
+    /// Whether the phone is never to be asked for a checksum over it.
+    spared: bool,
+    share: Option<Arc<()>>,
 }
 
 impl Afc {
     pub fn new(stream: Stream) -> Afc {
-        Afc { stream, packet: 0 }
+        Afc { stream, packet: 0, checksums: 0, spared: false, share: None }
+    }
+
+    /// The same connection, but one that never asks for a checksum. For a
+    /// service that goes on running when the connection is closed: the files
+    /// that checksums leave open would add up in it until the phone is
+    /// restarted, and at some point it could open no others.
+    pub fn without_checksums(mut self) -> Afc {
+        self.spared = true;
+        self
+    }
+
+    /// Has the connection hold a share for as long as it is open. Whoever
+    /// hands out the shares can tell by them how many connections there are.
+    pub fn hold(&mut self, share: Arc<()>) {
+        self.share = Some(share);
+    }
+
+    /// Whether anything was asked over it so far.
+    pub fn was_used(&self) -> bool {
+        self.packet > 0
+    }
+
+    /// Whether files are open on the phone until this connection is closed.
+    /// One of them that is deleted takes up its room until then.
+    pub fn holds_files(&self) -> bool {
+        self.checksums > 0
+    }
+
+    /// Whether it is time for a new one in its place.
+    pub fn is_worn(&self) -> bool {
+        self.checksums >= CHECKSUMS
+    }
+
+    /// Whether it holds a share of `whole`.
+    pub fn holds(&self, whole: &Arc<()>) -> bool {
+        self.share.as_ref().is_some_and(|share| Arc::ptr_eq(share, whole))
     }
 
     fn send(&mut self, operation: u64, own: &[u8], data: &[u8]) -> Result<()> {
@@ -232,6 +302,55 @@ impl Afc {
         Ok(parse_info(&self.expect_data(op::DATA)?))
     }
 
+    /// What `info` says of each of many files, in their order.
+    pub fn infos(&mut self, paths: &[String]) -> Result<Vec<Result<Info>>> {
+        self.each(op::GET_FILE_INFO, paths, parse_info)
+    }
+
+    /// What `read_dir` says of each of many folders, in their order.
+    pub fn read_dirs(&mut self, paths: &[String]) -> Result<Vec<Result<Vec<String>>>> {
+        self.each(op::READ_DIR, paths, parse_names)
+    }
+
+    /// Asks the same about each of many paths. The questions are sent some
+    /// way ahead of the answers, so that the time a question takes to travel
+    /// is not paid for every one. An error that ends the connection ends the
+    /// whole; one about a single path stands in that path's place.
+    fn each<T>(&mut self, operation: u64, paths: &[String], read: fn(&[u8]) -> T) -> Result<Vec<Result<T>>> {
+        let mut answers = Vec::with_capacity(paths.len());
+        for some in paths.chunks(QUESTIONS) {
+            for path in some {
+                self.send(operation, &path_bytes(path)?, &[])?;
+            }
+            for _ in some {
+                match self.expect_data(op::DATA) {
+                    Ok(payload) => answers.push(Ok(read(&payload))),
+                    Err(Error::Afc(code)) => answers.push(Err(Error::Afc(code))),
+                    Err(error) => return Err(error),
+                }
+            }
+        }
+        Ok(answers)
+    }
+
+    /// The phone's own checksum of `length` bytes of a file, from `offset`
+    /// on. `None` when this phone has none to give, or one of another kind.
+    pub fn checksum(&mut self, path: &str, offset: u64, length: u64) -> Result<Option<[u8; digest::LENGTH]>> {
+        if self.spared {
+            return Ok(None);
+        }
+        let mut own = offset.to_le_bytes().to_vec();
+        own.extend_from_slice(&length.to_le_bytes());
+        own.extend_from_slice(&path_bytes(path)?);
+        self.checksums += 1;
+        self.send(op::CHECKSUM_OF_RANGE, &own, &[])?;
+        let (operation, payload) = self.receive()?;
+        match Self::status_of(&payload) {
+            Error::Afc(NO_RESOURCES) if operation == op::STATUS => Err(Error::Afc(NO_RESOURCES)),
+            _ => Ok(if operation == op::DATA { payload.try_into().ok() } else { None }),
+        }
+    }
+
     /// Free space on the phone, in bytes.
     pub fn free_space(&mut self) -> Result<u64> {
         self.send(op::GET_DEVICE_INFO, &[], &[])?;
@@ -257,12 +376,28 @@ impl Afc {
         }
     }
 
-    /// Reads the next bytes of an open file into `buf`. Zero means the end.
-    pub fn read(&mut self, handle: u64, buf: &mut [u8]) -> Result<usize> {
+    /// Moves the position of an open file to `offset` from its start.
+    pub fn seek(&mut self, handle: u64, offset: u64) -> Result<()> {
+        // The second number says what the third one counts from: 0 is the start.
+        let mut own = [0u8; 24];
+        own[..8].copy_from_slice(&handle.to_le_bytes());
+        own[16..].copy_from_slice(&offset.to_le_bytes());
+        self.send(op::FILE_SEEK, &own, &[])?;
+        self.expect_done()
+    }
+
+    /// Asks for the next `length` bytes of an open file. More can be asked
+    /// for before the first are taken: the phone then reads on while what
+    /// it has read is on its way. Every question needs its `take_read`.
+    pub fn ask_read(&mut self, handle: u64, length: usize) -> Result<()> {
         let mut own = [0u8; 16];
         own[..8].copy_from_slice(&handle.to_le_bytes());
-        own[8..].copy_from_slice(&(buf.len() as u64).to_le_bytes());
-        self.send(op::FILE_READ, &own, &[])?;
+        own[8..].copy_from_slice(&(length as u64).to_le_bytes());
+        self.send(op::FILE_READ, &own, &[])
+    }
+
+    /// Takes the bytes that were asked for first. Zero means the end of the file.
+    pub fn take_read(&mut self, buf: &mut [u8]) -> Result<usize> {
         let (operation, length) = self.receive_header()?;
         if operation == op::DATA {
             if length > buf.len() as u64 {
@@ -283,10 +418,83 @@ impl Afc {
         }
     }
 
-    /// Writes `data` at the current position of an open file.
-    pub fn write(&mut self, handle: u64, data: &[u8]) -> Result<()> {
-        self.send(op::FILE_WRITE, &handle.to_le_bytes(), data)?;
+    /// Reads the next bytes of an open file into `buf`. Zero means the end.
+    pub fn read(&mut self, handle: u64, buf: &mut [u8]) -> Result<usize> {
+        self.ask_read(handle, buf.len())?;
+        self.take_read(buf)
+    }
+
+    /// Sends `data` for the current position of an open file. More can be
+    /// sent before the phone has answered; every piece needs its `take_write`.
+    pub fn ask_write(&mut self, handle: u64, data: &[u8]) -> Result<()> {
+        self.send(op::FILE_WRITE, &handle.to_le_bytes(), data)
+    }
+
+    /// Whether the piece that was sent first has been written.
+    pub fn take_write(&mut self) -> Result<()> {
         self.expect_done()
+    }
+
+    /// Reads `length` bytes from the current position of an open file and
+    /// hands them to `take`, a piece of at most `buffer`'s size at a time.
+    /// `Error::Short` when the file ends before that. After an error of
+    /// `take`, or one the phone reports, the connection is still in step.
+    pub fn read_through(&mut self, handle: u64, length: u64, buffer: &mut [u8], mut take: impl FnMut(&[u8]) -> Result<()>) -> Result<()> {
+        let mut under_way: VecDeque<usize> = VecDeque::with_capacity(AHEAD);
+        let mut left = length;
+        let mut trouble = None;
+        loop {
+            while trouble.is_none() && left > 0 && under_way.len() < AHEAD {
+                let piece = left.min(buffer.len() as u64) as usize;
+                self.ask_read(handle, piece)?;
+                under_way.push_back(piece);
+                left -= piece as u64;
+            }
+            let Some(asked) = under_way.pop_front() else { return trouble.map_or(Ok(()), Err) };
+            match self.take_read(&mut buffer[..asked]) {
+                Ok(0) => trouble = trouble.or(Some(Error::Short)),
+                Ok(n) => {
+                    // What an answer leaves out is asked for again; the next one goes on from where it ended.
+                    left += (asked - n) as u64;
+                    if trouble.is_none() {
+                        trouble = take(&buffer[..n]).err();
+                    }
+                }
+                Err(Error::Afc(code)) => trouble = trouble.or(Some(Error::Afc(code))),
+                Err(error) => return Err(error),
+            }
+        }
+    }
+
+    /// Writes `length` bytes from the current position of an open file on.
+    /// `fill` puts each piece into the buffer it is handed. After an error of
+    /// `fill`, or one the phone reports, the connection is still in step.
+    pub fn write_through(&mut self, handle: u64, length: u64, buffer: &mut [u8], mut fill: impl FnMut(&mut [u8]) -> Result<()>) -> Result<()> {
+        let mut under_way = 0;
+        let mut left = length;
+        let mut trouble = None;
+        loop {
+            while trouble.is_none() && left > 0 && under_way < AHEAD {
+                let piece = left.min(buffer.len() as u64) as usize;
+                match fill(&mut buffer[..piece]) {
+                    Ok(()) => {
+                        self.ask_write(handle, &buffer[..piece])?;
+                        under_way += 1;
+                        left -= piece as u64;
+                    }
+                    Err(error) => trouble = Some(error),
+                }
+            }
+            if under_way == 0 {
+                return trouble.map_or(Ok(()), Err);
+            }
+            match self.take_write() {
+                Ok(()) => {}
+                Err(Error::Afc(code)) => trouble = trouble.or(Some(Error::Afc(code))),
+                Err(error) => return Err(error),
+            }
+            under_way -= 1;
+        }
     }
 
     pub fn close(&mut self, handle: u64) -> Result<()> {
@@ -383,6 +591,109 @@ mod tests {
     fn paths_with_a_nul_are_refused() {
         assert!(matches!(path_bytes("a\0b"), Err(Error::Afc(7))));
         assert_eq!(path_bytes("/DCIM").unwrap(), b"/DCIM\0");
+    }
+
+    /// The other end of a connection: answers each request with what `answer` makes of its
+    /// operation, its own bytes and its data. The answer is an operation and a payload.
+    fn phone(mut answer: impl FnMut(u64, &[u8], &[u8]) -> (u64, Vec<u8>) + Send + 'static) -> Afc {
+        let (ours, mut theirs) = std::os::unix::net::UnixStream::pair().unwrap();
+        std::thread::spawn(move || {
+            let mut h = [0u8; HEADER];
+            while theirs.read_exact(&mut h).is_ok() {
+                let word = |at: usize| u64::from_le_bytes(h[at..at + 8].try_into().unwrap()) as usize;
+                let mut rest = vec![0u8; word(8) - HEADER];
+                theirs.read_exact(&mut rest).unwrap();
+                let (own, data) = rest.split_at(word(16) - HEADER);
+                let (operation, payload) = answer(word(32) as u64, own, data);
+                let mut reply = header(word(24) as u64, operation, 0, payload.len()).to_vec();
+                reply.extend_from_slice(&payload);
+                if theirs.write_all(&reply).is_err() {
+                    return;
+                }
+            }
+        });
+        Afc::new(Stream::Plain(ours))
+    }
+
+    fn status(code: u64) -> (u64, Vec<u8>) {
+        (op::STATUS, code.to_le_bytes().to_vec())
+    }
+
+    #[test]
+    fn a_file_is_read_in_order_also_when_answers_are_short() {
+        let content: Vec<u8> = (0..10_000u32).map(|n| (n * 31) as u8).collect();
+        let (served, mut at) = (content.clone(), 0);
+        let mut afc = phone(move |operation, own, _| {
+            assert_eq!(operation, op::FILE_READ);
+            let asked = u64::from_le_bytes(own[8..16].try_into().unwrap()) as usize;
+            // Now and then less than was asked for.
+            let n = if at % 3 == 0 { asked } else { asked / 2 + 1 }.min(served.len() - at);
+            at += n;
+            (op::DATA, served[at - n..at].to_vec())
+        });
+        let mut got = Vec::new();
+        afc.read_through(1, 9_000, &mut [0; 700], |data| {
+            got.extend_from_slice(data);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(got, content[..9_000]);
+        // A file that ends early is not taken for a whole one.
+        assert!(matches!(afc.read_through(1, 5_000, &mut [0; 700], |_| Ok(())), Err(Error::Short)));
+    }
+
+    #[test]
+    fn a_connection_stays_in_step_after_a_copy_was_given_up() {
+        let mut afc = phone(|operation, _, _| match operation {
+            op::FILE_READ => (op::DATA, vec![7; 100]),
+            op::FILE_WRITE => status(NO_SPACE),
+            _ => (op::DATA, b"st_size\x0042\0".to_vec()),
+        });
+        let mut pieces = 0;
+        let given_up = afc.read_through(1, 1_000, &mut [0; 100], |_| {
+            pieces += 1;
+            if pieces == 3 { Err(Error::Cancelled) } else { Ok(()) }
+        });
+        assert!(matches!(given_up, Err(Error::Cancelled)));
+        assert_eq!(pieces, 3);
+        // The next answer is the one to the next question, not a piece that was still on its way.
+        assert_eq!(afc.info("/x").unwrap().size, 42);
+        assert!(matches!(afc.write_through(1, 1_000, &mut [0; 100], |_| Ok(())), Err(Error::Afc(NO_SPACE))));
+        assert_eq!(afc.info("/x").unwrap().size, 42);
+        assert!(matches!(afc.write_through(1, 1_000, &mut [0; 100], |_| Err(Error::Changed)), Err(Error::Changed)));
+        assert_eq!(afc.info("/x").unwrap().size, 42);
+    }
+
+    #[test]
+    fn many_files_are_asked_about_at_once_and_answered_in_order() {
+        let mut afc = phone(|_, own, _| {
+            let path = std::str::from_utf8(&own[..own.len() - 1]).unwrap();
+            match path.strip_prefix("/f").and_then(|n| n.parse::<u64>().ok()) {
+                Some(n) if n % 10 == 3 => status(8),
+                Some(n) => (op::DATA, format!("st_size\0{n}\0").into_bytes()),
+                None => status(7),
+            }
+        });
+        let paths: Vec<String> = (0..200).map(|n| format!("/f{n}")).collect();
+        let infos = afc.infos(&paths).unwrap();
+        assert_eq!(infos.len(), 200);
+        for (n, info) in infos.iter().enumerate() {
+            match info {
+                Ok(info) => assert_eq!(info.size, n as u64),
+                Err(error) => assert!(error.is_not_found() && n % 10 == 3),
+            }
+        }
+    }
+
+    #[test]
+    fn a_phone_without_checksums_is_no_error() {
+        let mut none = phone(|_, _, _| status(15));
+        assert_eq!(none.checksum("/x", 0, 10).unwrap(), None);
+        // One of another kind can't be compared.
+        let mut other = phone(|_, _, _| (op::DATA, vec![1; 32]));
+        assert_eq!(other.checksum("/x", 0, 10).unwrap(), None);
+        let mut same = phone(|_, _, _| (op::DATA, vec![1; 20]));
+        assert_eq!(same.checksum("/x", 0, 10).unwrap(), Some([1; 20]));
     }
 
     #[test]

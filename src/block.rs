@@ -1,6 +1,6 @@
 //! The buffer a copy passes file data through.
 
-use crate::Result;
+use crate::{Error, Result};
 use std::ffi::{c_int, c_void};
 use std::ops::{Deref, DerefMut};
 use std::ptr::{null_mut, NonNull};
@@ -34,7 +34,7 @@ impl Block {
         // A failed mapping is reported as the address -1.
         match NonNull::new(address.cast::<u8>()) {
             Some(start) if address as isize != -1 => Ok(Block { start, length }),
-            _ => Err(std::io::Error::last_os_error().into()),
+            _ => Err(Error::Mac(std::io::Error::last_os_error())),
         }
     }
 }

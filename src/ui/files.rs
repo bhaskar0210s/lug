@@ -6,37 +6,39 @@
 mod tiles;
 
 use self::tiles::{Tile, Tiles};
+use super::incoming::{self, Arrived, Load};
 use super::picture::Picture;
 use super::promise::Source;
-use super::session;
+use super::session::{self, Route};
 use super::shell::Shell;
 use super::{
-    bytes, count, centred, count_in, date_text, decorative, extension, icon, is_delete_key, ns, on_main, seen_width, type_identifier, with_shell, Look,
+    bytes, count, centred, count_in, date_text, decorative, extension, icon, is_delete_key, ns, on_main, picture_view, seen_width, type_identifier, with_shell, Look,
 };
 use lug::afc::{self, Afc};
 use lug::apps::{App, DOCUMENTS};
-use lug::{transfer, Error, Result};
+use lug::transfer::{self, Flight, Progress};
+use lug::{Error, Result};
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, ProtocolObject, Sel};
 use objc2::{define_class, msg_send, sel, ClassType, DefinedClass, MainThreadMarker, MainThreadOnly, Message};
 use objc2_app_kit::{
-    NSAccessibility, NSAutoresizingMaskOptions, NSCollectionView, NSCollectionViewDataSource, NSCollectionViewDelegate,
+    NSAccessibility, NSAutoresizingMaskOptions, NSButton, NSCollectionView, NSCollectionViewDataSource, NSCollectionViewDelegate,
     NSCollectionViewDelegateFlowLayout, NSCollectionViewFlowLayout, NSCollectionViewItem, NSCollectionViewLayout,
-    NSCollectionViewScrollPosition, NSColor, NSColorSpace, NSControl, NSControlTextEditingDelegate, NSDragOperation, NSDraggingInfo,
-    NSEvent, NSEventModifierFlags, NSFont, NSFontWeightRegular, NSImage, NSImageView, NSIndexPathNSCollectionViewAdditions,
+    NSCollectionViewScrollPosition, NSColor, NSColorSpace, NSControl, NSControlTextEditingDelegate, NSDragOperation, NSDraggingInfo, NSDraggingSession,
+    NSEvent, NSEventModifierFlags, NSFont, NSFontWeightRegular, NSImage, NSIndexPathNSCollectionViewAdditions,
     NSLineBreakMode, NSMenu, NSMenuDelegate, NSOutlineView, NSOutlineViewDataSource, NSOutlineViewDisclosureButtonKey, NSOutlineViewDelegate, NSPasteboard,
-    NSPasteboardTypeFileURL, NSPasteboardWriting, NSResponder, NSScrollView, NSTableCellView, NSTableColumn, NSTableView,
+    NSPasteboardWriting, NSResponder, NSScrollView, NSTableCellView, NSTableColumn, NSTableView,
     NSTableViewColumnAutoresizingStyle, NSText, NSTextAlignment, NSTextField, NSTextFieldDelegate, NSUserInterfaceItemIdentification,
     NSView, NSViewFrameDidChangeNotification,
 };
 use objc2_foundation::{
-    NSArray, NSEdgeInsets, NSIndexPath, NSIndexSet, NSInteger, NSMutableIndexSet, NSNotFound, NSNotification, NSNotificationCenter,
-    NSObject, NSObjectProtocol, NSPoint, NSRange, NSRect, NSSet, NSSize, NSString, NSURL,
+    NSArray, NSCopying, NSEdgeInsets, NSIndexPath, NSIndexSet, NSInteger, NSMutableIndexSet, NSNotFound, NSNotification, NSNotificationCenter,
+    NSObject, NSObjectProtocol, NSPoint, NSRange, NSRect, NSSet, NSSize, NSString,
 };
 use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
-use std::path::PathBuf;
-use std::sync::Mutex;
+use std::sync::atomic::Ordering;
+use std::sync::{Arc, Mutex};
 use std::thread;
 
 const ROW: f64 = 24.0;
@@ -92,11 +94,14 @@ static READING: Mutex<Reading> = Mutex::new(Reading { waiting: VecDeque::new(), 
 
 fn list(afc: &mut Afc, path: &str) -> Result<Vec<Row>> {
     let mut rows = Vec::new();
-    for name in afc.read_dir(path)? {
-        if name.starts_with('.') {
-            continue;
-        }
-        match afc.info(&afc::join(path, &name)) {
+    let mut names = afc.read_dir(path)?;
+    // Hidden files stay out of sight, so what a cut-off copy left is seen to here.
+    transfer::clear_leftovers(afc, path, &names);
+    names.retain(|name| !name.starts_with('.'));
+    let paths: Vec<String> = names.iter().map(|name| afc::join(path, name)).collect();
+    let infos = afc.infos(&paths)?;
+    for (name, info) in names.into_iter().zip(infos) {
+        match info {
             // A file the phone gives no date of making for shows when it was last changed.
             Ok(info) => rows.push(Row { name, is_dir: info.is_dir, size: info.size, created: if info.created != 0 { info.created } else { info.modified } }),
             // Gone between the listing and the look.
@@ -154,7 +159,7 @@ fn read_what_waits() {
             continue;
         }
         let mut result = session::with_documents(&request.app, |afc| list(afc, &request.path));
-        if result.as_ref().is_err_and(session::is_broken_connection) {
+        if result.as_ref().is_err_and(Error::is_broken_connection) {
             // The connection had gone stale; a fresh one gets one more try.
             result = session::with_documents(&request.app, |afc| list(afc, &request.path));
         }
@@ -163,31 +168,60 @@ fn read_what_waits() {
     }
 }
 
-/// Copies files and folders from the Mac into a folder of an app on the phone.
-pub fn upload(paths: Vec<PathBuf>, app: String, folder: String, node: u64, generation: u64) {
+/// Copies files and folders from the Mac into a folder of an app on the
+/// phone. What can't be copied is noted, and the rest goes on.
+pub fn upload(arrived: Arrived, app: String, folder: String) {
+    let phone = session::udid();
     thread::spawn(move || {
-        let (bytes, files) = paths.iter().map(|path| transfer::local_size(path)).fold((0, 0), |a, b| (a.0 + b.0, a.1 + b.1));
-        let Some(progress) = count_in(bytes, files) else { return };
-        let result = session::with_documents(&app, |afc| {
-            transfer::check_space(afc, bytes)?;
-            for path in &paths {
-                transfer::upload(afc, path, &folder, &progress)?;
+        let _flight = Flight::new();
+        // Everything that was dropped counts, also a folder with nothing in it.
+        let sizes: Vec<(u64, u64)> = arrived.paths.iter().map(|path| transfer::local_size(path)).map(|(bytes, files)| (bytes, files.max(1))).collect();
+        let (size, files) = sizes.iter().fold((0, 0), |a, b| (a.0 + b.0, a.1 + b.1));
+        let Some(progress) = count_in(size, files) else { return };
+        let line = Route::new(&phone, Some(&app), &progress);
+        if let Err(why) = upload_all(&line, &arrived, &sizes, &folder, &progress) {
+            let progress = progress.clone();
+            on_main(move |shell| shell.status.fail(&progress, &why));
+        }
+        on_main(move |shell| shell.files.reload_at(&app, &folder));
+    });
+}
+
+/// Copies everything that arrived. An error is one that ended all of it, in words.
+fn upload_all(line: &Route, arrived: &Arrived, sizes: &[(u64, u64)], folder: &str, progress: &Arc<Progress>) -> std::result::Result<(), String> {
+    let needed = sizes.iter().map(|size| size.0).sum();
+    match transfer::on_line(line, |afc| transfer::lacks_space(afc, needed)) {
+        Ok(Some(free)) => return Err(format!("Not enough room on the iPhone: {} to copy, {} free", bytes(needed), bytes(free))),
+        Ok(None) => {}
+        Err(Error::Cancelled) => return Ok(()),
+        Err(error) => return Err(format!("Couldn't copy to the iPhone: {error}")),
+    }
+    let things: Vec<_> = arrived.paths.iter().zip(sizes).collect();
+    let at_once = arrived.paths.first().map_or(1, |path| transfer::files_at_once(path));
+    let why = Mutex::new(None);
+    let copied = transfer::side_by_side(line, &things, at_once, |line, &(path, &(size, files))| {
+        let name = path.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default();
+        match transfer::upload(line, path, folder, progress) {
+            Ok(_) => {
+                if transfer::local_size(path).1 == 0 {
+                    progress.files_done.fetch_add(1, Ordering::Relaxed);
+                }
+                Ok(true)
             }
-            Ok(())
-        });
-        match result {
-            Ok(()) | Err(Error::Cancelled) => {}
+            Err(error) if error.ends_everything() => {
+                why.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(|| format!("Couldn't copy {name}: {error}"));
+                Err(error)
+            }
             Err(error) => {
-                let message = if matches!(error, Error::Afc(18)) {
-                    "The iPhone does not have enough free space.".to_string()
-                } else {
-                    format!("Couldn't copy to the iPhone: {error}")
-                };
-                on_main(move |shell| shell.status.fail(&progress, &message));
+                progress.failed(&name, size, files, &error);
+                Ok(false)
             }
         }
-        on_main(move |shell| shell.files.reload(generation, node));
     });
+    match copied {
+        Ok(_) | Err(Error::Cancelled) => Ok(()),
+        Err(error) => Err(why.into_inner().unwrap_or_else(|e| e.into_inner()).unwrap_or_else(|| error.to_string())),
+    }
 }
 
 /// A row to delete from the phone.
@@ -204,7 +238,7 @@ pub struct Doomed {
 /// stale, a fresh one gets one more try.
 fn with_app<T>(app: &str, work: impl Fn(&mut Afc) -> Result<T>) -> Result<T> {
     let result = session::with_documents(app, &work);
-    if result.as_ref().is_err_and(session::is_broken_connection) {
+    if result.as_ref().is_err_and(Error::is_broken_connection) {
         return session::with_documents(app, &work);
     }
     result
@@ -277,7 +311,7 @@ fn rename(app: String, folder: String, from: String, to: String, node: u64, gene
             let now = match result {
                 Ok(()) => to,
                 Err(error) => {
-                    let taken = matches!(error, Error::Afc(transfer::EXISTS));
+                    let taken = matches!(error, Error::Afc(afc::EXISTS));
                     let message = if taken { format!("The name “{to}” is already taken.") } else { format!("Couldn't rename “{from}”: {error}") };
                     shell.status.say(&message);
                     from
@@ -348,32 +382,37 @@ impl Node {
     fn object(&self) -> &AnyObject {
         self.as_ref()
     }
+
+    /// Copies what was dropped on this app or folder into it. False when there is nothing in it to copy.
+    fn receive(&self, pasteboard: &NSPasteboard) -> bool {
+        let load = Load::read(pasteboard);
+        if load.is_empty() {
+            return false;
+        }
+        let (app, folder) = (self.ivars().app.clone(), self.ivars().path.clone());
+        load.fetch(move |arrived| upload(arrived, app, folder));
+        true
+    }
 }
 
 fn node(item: Option<&AnyObject>) -> Option<&Node> {
     item?.downcast_ref::<Node>()
 }
 
-/// The paths of the files a drag from the Finder carries.
-fn dropped_paths(pasteboard: &NSPasteboard) -> Vec<PathBuf> {
-    let Some(items) = pasteboard.pasteboardItems() else { return Vec::new() };
-    items
-        .iter()
-        .filter_map(|item| {
-            // SAFETY: the type is a constant string exported by AppKit.
-            let text = item.stringForType(unsafe { NSPasteboardTypeFileURL })?;
-            let url = NSURL::URLWithString(&text)?;
-            // A drag can carry a reference to the file in place of its path.
-            let url = url.filePathURL().unwrap_or(url);
-            Some(PathBuf::from(url.path()?.to_string()))
-        })
-        .collect()
+/// Whether the system's list has a method of its own by this name: what it
+/// is told about a drag is up to it, and it has not all of the methods there are.
+fn list_answers(selector: Sel) -> bool {
+    NSOutlineView::class().instance_method(selector).is_some()
 }
 
+/// What a drag over a place where nothing can be put is told.
+const NOWHERE: &str = "Let go on an app, or on a folder in one: that is where the files go.";
+
 /// What the list keeps of its own.
+#[derive(Default)]
 struct ListIvars {
-    /// Every disclosure triangle the list has been given; see `List::view_for`.
-    triangles: RefCell<Vec<Retained<NSView>>>,
+    /// The one disclosure triangle AppKit made; see `List::triangle`.
+    model: OnceCell<Retained<NSButton>>,
 }
 
 define_class!(
@@ -405,6 +444,24 @@ define_class!(
         fn make_view(&self, identifier: &NSString, owner: Option<&AnyObject>) -> Option<Retained<NSView>> {
             self.view_for(identifier, owner)
         }
+
+        #[unsafe(method(draggingExited:))]
+        fn dragging_exited(&self, info: Option<&AnyObject>) {
+            if list_answers(sel!(draggingExited:)) {
+                // SAFETY: forwards the same message to the superclass, which was asked whether it takes it.
+                let _: () = unsafe { msg_send![super(self), draggingExited: info] };
+            }
+            with_shell(|shell| shell.status.set_hint(None));
+        }
+
+        #[unsafe(method(draggingEnded:))]
+        fn dragging_ended(&self, info: Option<&AnyObject>) {
+            if list_answers(sel!(draggingEnded:)) {
+                // SAFETY: as above.
+                let _: () = unsafe { msg_send![super(self), draggingEnded: info] };
+            }
+            with_shell(|shell| shell.status.set_hint(None));
+        }
     }
 );
 
@@ -426,35 +483,48 @@ struct Pending {
 }
 
 impl List {
-    /// Makes a view for a row, or hands out one that is free again.
-    ///
-    /// A list that is read again lays its rows out again, and for each row
-    /// that can be opened AppKit makes a new disclosure triangle. On macOS 27
-    /// the old triangle is never let go of: it stays signed up for a
-    /// notification with a block that holds it, so a list that is refreshed
-    /// now and then gathers hundreds of them. A triangle whose row has let
-    /// go of it is therefore handed out again from here, and a new one is
-    /// made only when none is free.
+    /// A view for the list to use, as the system hands them out.
     fn view_for(&self, identifier: &NSString, owner: Option<&AnyObject>) -> Option<Retained<NSView>> {
         // SAFETY: the key is a constant string exported by AppKit.
-        let triangle = identifier.isEqualToString(unsafe { NSOutlineViewDisclosureButtonKey });
-        if triangle {
-            // SAFETY: the views are kept alive by the list of them, and only whether one has a superview is looked at.
-            let free = self.ivars().triangles.borrow().iter().find(|view| unsafe { view.superview() }.is_none()).cloned();
-            if free.is_some() {
-                return free;
-            }
+        if identifier.isEqualToString(unsafe { NSOutlineViewDisclosureButtonKey }) {
+            self.triangle(identifier, owner)
+        } else {
+            self.made(identifier, owner)
         }
+    }
+
+    fn made(&self, identifier: &NSString, owner: Option<&AnyObject>) -> Option<Retained<NSView>> {
         // SAFETY: the superclass makes the view or finds one to use again, as it would without this class.
-        let view: Option<Retained<NSView>> = unsafe { msg_send![super(self), makeViewWithIdentifier: identifier, owner: owner] };
-        if let (true, Some(view)) = (triangle, &view) {
-            self.ivars().triangles.borrow_mut().push(view.clone());
-        }
-        view
+        unsafe { msg_send![super(self), makeViewWithIdentifier: identifier, owner: owner] }
+    }
+
+    /// A disclosure triangle for a row: a button of this app's own, which
+    /// looks and works like the one AppKit made for the first row.
+    ///
+    /// AppKit's own are never let go of on macOS 27: each stays signed up for
+    /// a notification with a block that holds it, and a list that is
+    /// refreshed now and then gathers hundreds of them. Handing one out again
+    /// is no way round that, because its old row takes it back.
+    fn triangle(&self, identifier: &NSString, owner: Option<&AnyObject>) -> Option<Retained<NSView>> {
+        let model = match self.ivars().model.get() {
+            Some(model) => model.clone(),
+            None => {
+                let made = self.made(identifier, owner)?;
+                match made.downcast::<NSButton>() {
+                    Ok(button) => self.ivars().model.get_or_init(|| button).clone(),
+                    Err(other) => return Some(other),
+                }
+            }
+        };
+        let cell = model.cell()?.copy();
+        let button = NSButton::initWithFrame(NSButton::alloc(self.mtm()), model.frame());
+        button.setCell(Some(&cell));
+        button.setIdentifier(Some(identifier));
+        Some(Retained::into_super(Retained::into_super(button)))
     }
 
     fn new(mtm: MainThreadMarker, frame: NSRect) -> Retained<NSOutlineView> {
-        let this = Self::alloc(mtm).set_ivars(ListIvars { triangles: RefCell::new(Vec::new()) });
+        let this = Self::alloc(mtm).set_ivars(ListIvars::default());
         // SAFETY: `initWithFrame:` is the designated initializer of the superclass.
         let this: Retained<List> = unsafe { msg_send![super(this), initWithFrame: frame] };
         Retained::into_super(this)
@@ -533,18 +603,29 @@ define_class!(
             &self,
             outline: &NSOutlineView,
             info: &ProtocolObject<dyn NSDraggingInfo>,
-            item: Option<&AnyObject>,
+            _item: Option<&AnyObject>,
             _index: NSInteger,
         ) -> NSDragOperation {
             // A drag that began in this window has nowhere to go inside it.
             if info.draggingSource().is_some() {
                 return NSDragOperation::None;
             }
-            let Some(folder) = node(item).and_then(|node| self.folder_of(node)) else { return NSDragOperation::None };
+            // The row the pointer is on. The list itself would propose the
+            // last one for the empty space below, which nobody points at.
+            let at = outline.convertPoint_fromView(info.draggingLocation(), None);
+            let folder = self.drop_folder(outline.itemAtRow(outline.rowAtPoint(at)).as_deref());
+            let hint = folder.as_ref().map_or(NOWHERE.to_string(), |folder| format!("Let go to copy into “{}” on the iPhone.", folder.ivars().name));
+            with_shell(|shell| shell.status.set_hint(Some(&hint)));
+            let Some(folder) = folder else { return NSDragOperation::None };
             // The whole folder lights up, wherever in it the pointer is.
             // SAFETY: the item is one of this list's own rows; -1 means "on the item".
             unsafe { outline.setDropItem_dropChildIndex(Some(folder.object()), -1) };
             NSDragOperation::Copy
+        }
+
+        #[unsafe(method(outlineView:draggingSession:willBeginAtPoint:forItems:))]
+        fn drag_begins(&self, _outline: &NSOutlineView, _session: &NSDraggingSession, _at: NSPoint, _items: &NSArray) {
+            with_shell(|shell| shell.promises.drag_began());
         }
 
         #[unsafe(method(outlineView:acceptDrop:item:childIndex:))]
@@ -613,6 +694,11 @@ define_class!(
         #[unsafe(method_id(collectionView:pasteboardWriterForItemAtIndexPath:))]
         fn tile_writer(&self, _view: &NSCollectionView, path: &NSIndexPath) -> Option<Retained<ProtocolObject<dyn NSPasteboardWriting>>> {
             self.tile(path.item() as usize).and_then(|node| writer_for(node.object()))
+        }
+
+        #[unsafe(method(collectionView:draggingSession:willBeginAtPoint:forItemsAtIndexPaths:))]
+        fn tile_drag_begins(&self, _view: &NSCollectionView, _session: &NSDraggingSession, _at: NSPoint, _paths: &NSSet<NSIndexPath>) {
+            with_shell(|shell| shell.promises.drag_began());
         }
 
         /// A line of text in place of a folder's contents is nothing to select.
@@ -879,15 +965,27 @@ impl Controller {
         }
     }
 
-    fn accept_drop(&self, info: &ProtocolObject<dyn NSDraggingInfo>, item: Option<&AnyObject>) -> bool {
-        let Some(folder) = node(item).and_then(|node| self.folder_of(node)) else { return false };
-        let paths = dropped_paths(&info.draggingPasteboard());
-        if paths.is_empty() {
-            return false;
+    /// The folder a drop on a row of the list goes into. Below the rows it
+    /// is the one that is selected, or that of the selected file, or the
+    /// app there is only one of.
+    fn drop_folder(&self, item: Option<&AnyObject>) -> Option<Retained<Node>> {
+        if let Some(node) = node(item) {
+            return self.folder_of(node);
         }
-        let ivars = folder.ivars();
-        upload(paths, ivars.app.clone(), ivars.path.clone(), ivars.id, self.ivars().generation.get());
-        true
+        let ivars = self.ivars();
+        let outline = ivars.outline.get()?;
+        if outline.numberOfSelectedRows() == 1 {
+            let selected = outline.itemAtRow(outline.selectedRow()).and_then(|item| item.downcast::<Node>().ok())?;
+            return self.folder_of(&selected);
+        }
+        let roots = ivars.roots.borrow();
+        roots.first().filter(|_| roots.len() == 1).cloned()
+    }
+
+    fn accept_drop(&self, info: &ProtocolObject<dyn NSDraggingInfo>, item: Option<&AnyObject>) -> bool {
+        let folder = self.drop_folder(item);
+        with_shell(|shell| shell.status.set_hint(None));
+        folder.is_some_and(|folder| folder.receive(&info.draggingPasteboard()))
     }
 
     fn view_for(&self, outline: &NSOutlineView, column: Option<&NSTableColumn>, item: &AnyObject) -> Option<Retained<NSView>> {
@@ -1040,7 +1138,7 @@ impl Controller {
         // SAFETY: the text field is a subview of the cell.
         unsafe { cell.setTextField(Some(&text)) };
         if identifier == NAME {
-            let image = NSImageView::initWithFrame(NSImageView::alloc(mtm), NSRect::new(NSPoint::new(1.0, (ROW - 16.0) / 2.0), NSSize::new(16.0, 16.0)));
+            let image = picture_view(mtm, NSRect::new(NSPoint::new(1.0, (ROW - 16.0) / 2.0), NSSize::new(16.0, 16.0)));
             image.setAutoresizingMask(middle);
             image.setContentTintColor(Some(&NSColor::secondaryLabelColor()));
             decorative(&image);
@@ -1125,8 +1223,7 @@ impl Files {
         outline.setColumnAutoresizingStyle(NSTableViewColumnAutoresizingStyle::FirstColumnOnlyAutoresizingStyle);
         outline.setDraggingSourceOperationMask_forLocal(NSDragOperation::Copy, false);
         outline.setDraggingSourceOperationMask_forLocal(NSDragOperation::None, true);
-        // SAFETY: the type is a constant string exported by AppKit.
-        outline.registerForDraggedTypes(&NSArray::from_slice(&[unsafe { NSPasteboardTypeFileURL }]));
+        outline.registerForDraggedTypes(&incoming::drag_types());
         outline.setAccessibilityLabel(Some(&ns("Files")));
 
         let controller = Controller::new(mtm);
@@ -1175,8 +1272,7 @@ impl Files {
         unsafe { grid.registerClass_forItemWithIdentifier(Some(Tile::class()), &ns(TILE)) };
         grid.setDraggingSourceOperationMask_forLocal(NSDragOperation::Copy, false);
         grid.setDraggingSourceOperationMask_forLocal(NSDragOperation::None, true);
-        // SAFETY: the type is a constant string exported by AppKit.
-        grid.registerForDraggedTypes(&NSArray::from_slice(&[unsafe { NSPasteboardTypeFileURL }]));
+        grid.registerForDraggedTypes(&incoming::drag_types());
         grid.setDataSource(Some(ProtocolObject::from_ref(&*self.controller)));
         grid.setDelegate(Some(ProtocolObject::from_ref(&*self.controller)));
         if let Some(menu) = self.menu.borrow().as_ref() {
@@ -1397,7 +1493,11 @@ impl Files {
             return Some((index, folder));
         }
         let ivars = self.controller.ivars();
-        let folder = ivars.nodes.borrow().get(&ivars.here.get()).cloned()?;
+        let folder = ivars.nodes.borrow().get(&ivars.here.get()).cloned().or_else(|| {
+            // At the top none is open: the app there is only one of will do.
+            let roots = ivars.roots.borrow();
+            roots.first().filter(|_| roots.len() == 1).cloned()
+        })?;
         Some((None, folder))
     }
 
@@ -1405,13 +1505,19 @@ impl Files {
     /// place, or between the tiles. `None` when it has left. Lights up what
     /// a drop would go into, and says whether there is such a place.
     pub fn aim(&self, at: Option<Option<usize>>) -> bool {
-        let aim = at.and_then(|index| self.drop_target(index)).map(|(tile, _)| tile);
+        let target = at.and_then(|index| self.drop_target(index));
+        let hint = at.map(|_| match &target {
+            Some((_, folder)) => format!("Let go to copy into “{}” on the iPhone.", folder.ivars().name),
+            None => NOWHERE.to_string(),
+        });
+        let aim = target.map(|(tile, _)| tile);
         let ivars = self.controller.ivars();
         let before = ivars.aimed.replace(aim);
         if before != aim {
             self.light(before, false);
             self.light(aim, true);
         }
+        with_shell(|shell| shell.status.set_hint(hint.as_deref()));
         aim.is_some()
     }
 
@@ -1441,14 +1547,7 @@ impl Files {
     pub fn drop_at(&self, index: Option<usize>, pasteboard: &NSPasteboard) -> bool {
         let target = self.drop_target(index);
         self.aim(None);
-        let Some((_, folder)) = target else { return false };
-        let paths = dropped_paths(pasteboard);
-        if paths.is_empty() {
-            return false;
-        }
-        let ivars = folder.ivars();
-        upload(paths, ivars.app.clone(), ivars.path.clone(), ivars.id, self.generation());
-        true
+        target.is_some_and(|(_, folder)| folder.receive(pasteboard))
     }
 
     /// After a name under a tile was typed: the icon view has the keyboard again.
@@ -1710,7 +1809,18 @@ impl Files {
         }
     }
 
-    /// Reads a folder again, after something was copied into it.
+    /// Reads a folder of an app again, after something was copied into it.
+    /// The phone may have been unplugged and connected again since, so it is
+    /// looked for by its place, not by the number it had.
+    pub fn reload_at(&self, app: &str, folder: &str) {
+        let ivars = self.controller.ivars();
+        let found = ivars.nodes.borrow().values().find(|node| node.ivars().app == app && node.ivars().path == folder).map(|node| node.ivars().id);
+        if let Some(id) = found {
+            self.reload(ivars.generation.get(), id);
+        }
+    }
+
+    /// Reads a folder again.
     pub fn reload(&self, generation: u64, id: u64) {
         let ivars = self.controller.ivars();
         if generation != ivars.generation.get() {
@@ -1721,6 +1831,51 @@ impl Files {
         // A folder that was never opened is read when it is.
         if node.asked.get() {
             request(Request { generation, node: id, app: node.app.clone(), path: node.path.clone() }, true);
+        }
+    }
+
+    /// How many of the rows in view can be opened and have no triangle to
+    /// do it with, for the self-test: there should be none.
+    #[cfg(feature = "dev")]
+    pub fn rows_without_triangle(&self) -> usize {
+        // SAFETY: the key is a constant string exported by AppKit.
+        let key = unsafe { NSOutlineViewDisclosureButtonKey };
+        let lacks_one = |row: &NSInteger| {
+            let item = self.outline.itemAtRow(*row);
+            let view = self.outline.rowViewAtRow_makeIfNecessary(*row, false);
+            node(item.as_deref()).is_some_and(Node::is_container)
+                && view.is_some_and(|view| !view.subviews().iter().any(|part| part.identifier().is_some_and(|name| name.isEqualToString(key))))
+        };
+        (0..self.outline.numberOfRows()).filter(lacks_one).count()
+    }
+
+    /// The row with this name.
+    #[cfg(feature = "dev")]
+    pub fn row_named(&self, name: &str) -> Option<usize> {
+        let is_it = |row: &NSInteger| node(self.outline.itemAtRow(*row).as_deref()).is_some_and(|node| node.ivars().name == name);
+        (0..self.outline.numberOfRows()).find(is_it).map(|row| row as usize)
+    }
+
+    /// What a drag of a row out of the list would carry.
+    #[cfg(feature = "dev")]
+    pub fn promise_at(&self, row: usize) -> Option<Retained<objc2_app_kit::NSFilePromiseProvider>> {
+        let item = self.outline.itemAtRow(row as NSInteger)?;
+        let writer = writer_for(&item)?;
+        let writer: &AnyObject = (*writer).as_ref();
+        writer.downcast_ref::<objc2_app_kit::NSFilePromiseProvider>().map(|provider| provider.retain())
+    }
+
+    /// Opens or closes a row, as a click on its triangle does.
+    #[cfg(feature = "dev")]
+    pub fn turn(&self, row: usize) {
+        let Some(item) = self.outline.itemAtRow(row as NSInteger) else { return };
+        // SAFETY: the item is one of this list's own rows.
+        unsafe {
+            if self.outline.isItemExpanded(Some(&item)) {
+                self.outline.collapseItem(Some(&item));
+            } else {
+                self.outline.expandItem(Some(&item));
+            }
         }
     }
 
@@ -1847,8 +2002,8 @@ impl Files {
                     }
                 }
                 None => match self.len() {
-                    1 => "1 app".to_string(),
-                    n => format!("{} apps", count(n)),
+                    1 => "1 app takes files. Drag them onto it to copy them to the iPhone.".to_string(),
+                    n => format!("{} apps take files. Drag files onto one to copy them to the iPhone.", count(n)),
                 },
             };
         }

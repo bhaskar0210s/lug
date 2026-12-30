@@ -3,15 +3,16 @@
 
 use super::gallery::{self as grid, choice};
 use super::shell::{Shell, Tab};
-use super::{ns, session, set_shell, thumbs, with_shell, Look, APP};
+use super::{named, ns, session, set_shell, settings, thumbs, with_shell, Look, APP, DELETE};
 use lug::transfer;
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, ProtocolObject, Sel};
 use objc2::{define_class, msg_send, sel, MainThreadMarker, MainThreadOnly};
 use objc2_app_kit::{
     NSApplication, NSApplicationDelegate, NSApplicationTerminateReply, NSControlStateValueOff, NSControlStateValueOn,
-    NSEventModifierFlags, NSImage, NSMenu, NSMenuItem, NSMenuToolbarItem, NSToolbar, NSToolbarDelegate, NSToolbarDisplayMode,
-    NSToolbarFlexibleSpaceItemIdentifier, NSToolbarItem, NSWindow,
+    NSEventModifierFlags, NSImage, NSMenu, NSMenuItem, NSMenuToolbarItem, NSPopoverDelegate, NSSegmentedControl, NSToolbar, NSToolbarDelegate, NSToolbarDisplayMode,
+    NSToolbarFlexibleSpaceItemIdentifier, NSToolbarItem, NSToolbarItemVisibilityPriorityHigh, NSToolbarItemVisibilityPriorityLow, NSWindow,
+    NSWindowDelegate,
 };
 use objc2_foundation::{NSArray, NSNotification, NSObject, NSObjectProtocol, NSSet, NSString};
 use std::cell::RefCell;
@@ -64,12 +65,39 @@ const BACK: &str = "back";
 const ARRANGE: &str = "arrange";
 /// What that item is called.
 const ARRANGE_TITLE: &str = "Filter and Sort";
+/// The toolbar item that opens the settings.
+const SETTINGS: &str = "settings";
+/// The menu item that also shows what is in the Hidden album.
+const HIDDEN_TITLE: &str = "Show Hidden Items";
 
 /// The toolbar's items, in their order: icons or list first, then the way
-/// out of a folder, the tabs in the middle, the gallery's menu at the far end.
+/// out of a folder, the tabs in the middle, the gallery's menu and the
+/// settings at the far end.
 fn toolbar_items() -> Retained<NSArray<NSString>> {
     // SAFETY: the identifier is a constant string exported by AppKit.
-    NSArray::from_slice(&[&*ns(LOOKS), &*ns(BACK), &*ns(TABS), unsafe { NSToolbarFlexibleSpaceItemIdentifier }, &*ns(ARRANGE)])
+    NSArray::from_slice(&[&*ns(LOOKS), &*ns(BACK), &*ns(TABS), unsafe { NSToolbarFlexibleSpaceItemIdentifier }, &*ns(ARRANGE), &*ns(SETTINGS)])
+}
+
+/// Asks whether to quit while files are being copied. `true` when there is nothing to ask.
+fn may_quit() -> bool {
+    with_shell(|shell| {
+        if !shell.status.is_copying() {
+            return true;
+        }
+        shell.window.makeKeyAndOrderFront(None);
+        shell.status.ask(
+            "Files are still being copied. Quit and leave the rest?",
+            "Quit",
+            Box::new(|| {
+                stop_copies();
+                if let Some(mtm) = MainThreadMarker::new() {
+                    NSApplication::sharedApplication(mtm).terminate(None);
+                }
+            }),
+        );
+        false
+    })
+    .unwrap_or(true)
 }
 
 /// Stops the copies in flight and waits until each has removed what it had
@@ -99,6 +127,7 @@ define_class!(
             // One window: no tab bar, and no menu items about tabs.
             NSWindow::setAllowsAutomaticWindowTabbing(false, mtm);
             self.build_menu(&app);
+            settings::start(mtm);
             set_shell(Shell::new(mtm, self.as_ref()));
             with_shell(|shell| {
                 let toolbar = NSToolbar::initWithIdentifier(NSToolbar::alloc(mtm), &ns("main"));
@@ -107,6 +136,7 @@ define_class!(
                 toolbar.setAllowsUserCustomization(false);
                 toolbar.setCenteredItemIdentifiers(&NSSet::from_retained_slice(&[ns(TABS)]));
                 shell.window.setToolbar(Some(&toolbar));
+                shell.window.setDelegate(Some(ProtocolObject::from_ref(self)));
                 shell.window.makeKeyAndOrderFront(None);
                 show_arrangement(shell.gallery.arrangement());
                 thumbs::start(shell.picture_side());
@@ -125,6 +155,9 @@ define_class!(
 
         #[unsafe(method(applicationShouldTerminate:))]
         fn quits(&self, _app: &NSApplication) -> NSApplicationTerminateReply {
+            if !may_quit() {
+                return NSApplicationTerminateReply::TerminateCancel;
+            }
             stop_copies();
             NSApplicationTerminateReply::TerminateNow
         }
@@ -132,6 +165,21 @@ define_class!(
         #[unsafe(method(applicationSupportsSecureRestorableState:))]
         fn restores_state_securely(&self, _app: &NSApplication) -> bool {
             true
+        }
+    }
+
+    unsafe impl NSWindowDelegate for Delegate {
+        /// The app quits with its window, so closing it is asked about like quitting.
+        #[unsafe(method(windowShouldClose:))]
+        fn window_closes(&self, _window: &NSWindow) -> bool {
+            may_quit()
+        }
+    }
+
+    unsafe impl NSPopoverDelegate for Delegate {
+        #[unsafe(method(popoverDidClose:))]
+        fn settings_closed(&self, _notification: &NSNotification) {
+            settings::closed(self.mtm());
         }
     }
 
@@ -166,6 +214,18 @@ define_class!(
         #[unsafe(method(showFiles:))]
         fn show_files(&self, _sender: Option<&AnyObject>) {
             with_shell(|shell| shell.select_tab(Tab::Files));
+        }
+
+        #[unsafe(method(openSettings:))]
+        fn open_settings(&self, _sender: Option<&AnyObject>) {
+            settings::toggle(self.mtm(), self.as_ref(), ProtocolObject::from_ref(self));
+        }
+
+        #[unsafe(method(themeChosen:))]
+        fn theme_chosen(&self, sender: Option<&AnyObject>) {
+            if let Some(choice) = sender.and_then(|sender| sender.downcast_ref::<NSSegmentedControl>()) {
+                settings::choose(self.mtm(), choice.selectedSegment());
+            }
         }
 
         #[unsafe(method(refresh:))]
@@ -269,6 +329,8 @@ impl Delegate {
                 let item = NSToolbarItem::initWithItemIdentifier(NSToolbarItem::alloc(mtm), identifier);
                 item.setLabel(&ns("Show"));
                 item.setToolTip(Some(&ns("Show the gallery or the files")));
+                // In a narrow window the others make way for the tabs, the settings first.
+                item.setVisibilityPriority(NSToolbarItemVisibilityPriorityHigh);
                 with_shell(|shell| item.setView(Some(&shell.tabs)));
                 Some(item)
             }
@@ -303,6 +365,8 @@ impl Delegate {
                 let menu = NSMenu::initWithTitle(NSMenu::alloc(mtm), &ns(ARRANGE_TITLE));
                 menu.addItem(&NSMenuItem::sectionHeaderWithTitle(&ns("Show"), mtm));
                 self.add_show_items(&menu);
+                menu.addItem(&NSMenuItem::separatorItem(mtm));
+                self.arranging(&menu, HIDDEN_TITLE, choice::HIDDEN);
                 menu.addItem(&NSMenuItem::sectionHeaderWithTitle(&ns("Sort By"), mtm));
                 self.add_sort_items(&menu);
                 item.setMenu(&menu);
@@ -312,6 +376,22 @@ impl Delegate {
                     show_arrangement(shell.gallery.arrangement());
                     shell.set_arrange_item(item.clone());
                 });
+                Some(item)
+            }
+            SETTINGS => {
+                let item = NSToolbarItem::initWithItemIdentifier(NSToolbarItem::alloc(mtm), identifier);
+                item.setLabel(&ns("Settings"));
+                item.setToolTip(Some(&ns("Settings")));
+                item.setImage(NSImage::imageWithSystemSymbolName_accessibilityDescription(&ns("gearshape"), Some(&ns("Settings"))).as_deref());
+                item.setBordered(true);
+                let target: &AnyObject = self.as_ref();
+                // SAFETY: the action is implemented by this delegate, which lives as long as the app.
+                unsafe {
+                    item.setTarget(Some(target));
+                    item.setAction(Some(sel!(openSettings:)));
+                }
+                item.setVisibilityPriority(NSToolbarItemVisibilityPriorityLow);
+                settings::set_gear(item.clone());
                 Some(item)
             }
             _ => None,
@@ -352,9 +432,12 @@ impl Delegate {
         with_shell(|shell| {
             if action == sel!(copyToFolder:) {
                 shell.has_selection() && !shell.has_sheet()
+            } else if action == sel!(openSettings:) {
+                !shell.has_sheet()
             } else if action == sel!(addFiles:) {
-                shell.add_target().is_some() && !shell.has_sheet()
+                shell.can_add()
             } else if action == sel!(deleteFromPhone:) {
+                item.setTitle(&ns(&named(DELETE)));
                 shell.can_delete()
             } else if action == sel!(newFolder:) {
                 shell.can_make_folder()
@@ -364,6 +447,8 @@ impl Delegate {
                 shell.can_open()
             } else if action == sel!(enclosingFolder:) {
                 shell.can_go_up()
+            } else if action == sel!(arrangeGallery:) && item.tag() == choice::HIDDEN {
+                shell.tab() == Tab::Gallery && (shell.gallery.concealed() > 0 || shell.gallery.arrangement().hidden)
             } else if action == sel!(arrangeGallery:) {
                 shell.tab() == Tab::Gallery
             } else if action == sel!(stopCopying:) {
@@ -402,6 +487,8 @@ impl Delegate {
         let main = submenu(APP);
         add(&main, &format!("About {APP}"), sel!(orderFrontStandardAboutPanel:), "", false);
         main.addItem(&NSMenuItem::separatorItem(mtm));
+        add(&main, "Settings…", sel!(openSettings:), ",", true);
+        main.addItem(&NSMenuItem::separatorItem(mtm));
         add(&main, &format!("Hide {APP}"), sel!(hide:), "h", false);
         let others = add(&main, "Hide Others", sel!(hideOtherApplications:), "h", false);
         others.setKeyEquivalentModifierMask(NSEventModifierFlags::Command | NSEventModifierFlags::Option);
@@ -421,7 +508,7 @@ impl Delegate {
         // In the list, Return does the same, as in the Finder.
         add(&file, "Rename", sel!(renameSelected:), "", true);
         // Command-Delete, as in the Finder. The Delete key alone does the same in the lists.
-        add(&file, "Delete from iPhone…", sel!(deleteFromPhone:), "\u{8}", true);
+        add(&file, DELETE, sel!(deleteFromPhone:), "\u{8}", true);
         file.addItem(&NSMenuItem::separatorItem(mtm));
         add(&file, "Refresh", sel!(refresh:), "r", true);
         add(&file, "Stop Copying", sel!(stopCopying:), ".", true);
@@ -453,6 +540,8 @@ impl Delegate {
         add(&view, "Enclosing Folder", sel!(enclosingFolder:), "\u{F700}", true);
         view.addItem(&NSMenuItem::separatorItem(mtm));
         self.add_show_items(&view);
+        view.addItem(&NSMenuItem::separatorItem(mtm));
+        self.arranging(&view, HIDDEN_TITLE, choice::HIDDEN);
         view.addItem(&NSMenuItem::separatorItem(mtm));
         let sort = NSMenuItem::new(mtm);
         sort.setTitle(&ns("Sort By"));

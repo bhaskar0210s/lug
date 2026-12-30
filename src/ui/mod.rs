@@ -7,9 +7,11 @@ mod camera;
 mod dev;
 mod files;
 mod gallery;
+mod incoming;
 mod picture;
 mod promise;
 mod session;
+mod settings;
 mod shell;
 mod status;
 mod thumbs;
@@ -18,14 +20,18 @@ use dispatch2::DispatchQueue;
 use lug::transfer::Progress;
 use objc2::rc::Retained;
 use objc2::runtime::{AnyClass, AnyObject, ProtocolObject};
-use objc2::{msg_send, MainThreadMarker};
+use objc2::{msg_send, MainThreadMarker, MainThreadOnly};
 use objc2_app_kit::{
     NSAccessibility, NSApplication, NSApplicationActivationPolicy, NSCollectionView, NSControl, NSEvent, NSEventModifierFlags, NSImage,
-    NSWorkspace,
+    NSImageView, NSIndexPathNSCollectionViewAdditions, NSWorkspace,
 };
-use objc2_foundation::{NSDate, NSDateFormatter, NSDateFormatterStyle, NSNumber, NSNumberFormatter, NSNumberFormatterStyle, NSString};
+use objc2_foundation::{
+    NSDate, NSDateFormatter, NSDateFormatterStyle, NSIndexPath, NSInteger, NSNumber, NSNumberFormatter, NSNumberFormatterStyle, NSRect, NSSet, NSString,
+};
 use shell::Shell;
+use std::borrow::Cow;
 use std::cell::OnceCell;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc};
 
 // The types of files (`UTType`) live in this framework; nothing is called
@@ -35,6 +41,35 @@ extern "C" {}
 
 /// The app's name, as its menu and window show it.
 pub const APP: &str = "Lug";
+
+/// What the menus call deleting.
+pub const DELETE: &str = "Delete from iPhone…";
+
+/// Whether the attached device, or the last one there was, is an iPad.
+static IS_IPAD: AtomicBool = AtomicBool::new(false);
+
+/// A text as the window shows it. All of them speak of an iPhone; when it is
+/// an iPad that is attached, this puts that in its place. What stands in
+/// quotes is somebody's own name for something and stays as it is.
+pub fn named(text: &str) -> Cow<'_, str> {
+    if IS_IPAD.load(Ordering::Relaxed) {
+        Cow::Owned(for_ipad(text))
+    } else {
+        Cow::Borrowed(text)
+    }
+}
+
+fn for_ipad(text: &str) -> String {
+    let mut parts = text.split("iPhone");
+    let mut said = parts.next().unwrap_or_default().to_string();
+    for part in parts {
+        let is_ours = ["the ", "The ", "this ", "This ", "an ", "An ", "from "].iter().any(|word| said.ends_with(word));
+        let is_quoted = said.matches('\u{201c}').count() > said.matches('\u{201d}').count();
+        said.push_str(if is_ours && !is_quoted && !part.starts_with(char::is_alphanumeric) { "iPad" } else { "iPhone" });
+        said.push_str(part);
+    }
+    said
+}
 
 thread_local! {
     /// The window and its state. Set once, when the app has launched.
@@ -79,6 +114,15 @@ pub fn decorative(control: &NSControl) {
     if let Some(cell) = control.cell() {
         cell.setAccessibilityElement(false);
     }
+}
+
+/// A view for a picture that is only there to be looked at. The system's own
+/// takes drags of pictures whether it can use them or not, and keeps them
+/// from the list or the grid it is in; through this one they pass.
+pub fn picture_view(mtm: MainThreadMarker, frame: NSRect) -> Retained<NSImageView> {
+    let view = NSImageView::initWithFrame(NSImageView::alloc(mtm), frame);
+    view.unregisterDraggedTypes();
+    view
 }
 
 /// The space left and right of a grid in a view of `width`, so that as many
@@ -143,6 +187,32 @@ pub fn is_delete_key(event: &NSEvent) -> bool {
     const FORWARD_DELETE: u16 = 117;
     let held = NSEventModifierFlags::Command | NSEventModifierFlags::Option | NSEventModifierFlags::Control | NSEventModifierFlags::Shift;
     matches!(event.keyCode(), DELETE | FORWARD_DELETE) && (event.modifierFlags() & held).is_empty()
+}
+
+/// Whether a key press is an arrow key, on its own or with Shift.
+pub fn is_arrow_key(event: &NSEvent) -> bool {
+    let held = NSEventModifierFlags::Command | NSEventModifierFlags::Option | NSEventModifierFlags::Control;
+    matches!(event.keyCode(), 123..=126) && (event.modifierFlags() & held).is_empty()
+}
+
+/// Selects the first cell of a grid that is wholly in sight, for an arrow key
+/// with no selection to move. The grid itself lets such a key go by.
+pub fn select_first(grid: &NSCollectionView) {
+    let seen = grid.visibleRect();
+    let (top, bottom) = (seen.origin.y, seen.origin.y + seen.size.height);
+    let mut cells: Vec<usize> = grid.indexPathsForVisibleItems().iter().map(|path| path.item() as usize).collect();
+    cells.sort_unstable();
+    let whole = cells.iter().copied().find(|&cell| {
+        let frame = grid.frameForItemAtIndex(cell);
+        frame.origin.y >= top && frame.origin.y + frame.size.height <= bottom
+    });
+    let Some(first) = whole.or(cells.first().copied()) else { return };
+    let path = NSIndexPath::indexPathForItem_inSection(first as NSInteger, 0);
+    grid.setSelectionIndexPaths(&NSSet::from_retained_slice(&[path]));
+    with_shell(|shell| {
+        shell.status.clear_note();
+        shell.describe();
+    });
 }
 
 pub fn ns(text: &str) -> Retained<NSString> {
@@ -245,6 +315,17 @@ mod tests {
         assert_eq!(count(999), "999");
         let grouped = count(1774);
         assert!(grouped.ends_with("774") && grouped.len() >= 4, "{grouped}");
+    }
+
+    #[test]
+    fn an_ipad_is_called_one() {
+        assert_eq!(for_ipad("The iPhone was disconnected. Unlock the iPhone."), "The iPad was disconnected. Unlock the iPad.");
+        assert_eq!(for_ipad("Delete from iPhone…"), "Delete from iPad…");
+        assert_eq!(for_ipad("This iPhone's gallery"), "This iPad's gallery");
+        assert_eq!(for_ipad("Copied “the iPhone.pdf” to the iPhone."), "Copied “the iPhone.pdf” to the iPad.");
+        assert_eq!(for_ipad("Not copied: my iPhone.mov: it is no longer on the iPhone"), "Not copied: my iPhone.mov: it is no longer on the iPad");
+        assert_eq!(for_ipad("12 items"), "12 items");
+        assert_eq!(for_ipad("the iPhones"), "the iPhones");
     }
 
     #[test]

@@ -7,8 +7,12 @@
 //! `LUG_DEV_FRONT=1` draws the window as the one in use while it stays
 //! behind the others, so that a screenshot can be taken without taking the
 //! keyboard away from whatever is in front. `LUG_DEV_KEY=<seconds>:<key code>`
-//! presses a key in the window that long after launch, and
-//! `LUG_DEV_CLICK=<seconds>:<x>:<y>:<count>` clicks at a point in it.
+//! presses a key in the window that long after launch, or, with `all` in place
+//! of a key code, selects everything as the menu does, and
+//! `LUG_DEV_CLICK=<seconds>:<x>:<y>:<count>` clicks at a point in it. While
+//! the settings are open, both go to them.
+//!
+//! `LUG_DEV_PACE=<MB/s>` has the strip show a made-up copy at that speed.
 //!
 //! `LUG_DEV_COPY=<folder>` copies the whole gallery of the attached phone
 //! into the folder by the calls a drop makes, and reports on standard error.
@@ -19,29 +23,64 @@
 //! `LUG_DEV_FOLDER=<folder>` makes the panels of "Copy to Folder…" and
 //! "Add Files…" open in that folder, so a test can press their buttons
 //! without choosing a place by hand.
+//!
+//! `LUG_DEV_PHONE=<folder>` uses a folder in place of a phone: `Media` in it
+//! is the media folder, and `Apps/<app>/Documents` holds the documents of
+//! each app. `LUG_DEV_UNPLUG=<seconds>:<seconds>` unplugs it after the first
+//! time and plugs it in again after the second, and `LUG_DEV_SLOW=<MB/s>`
+//! makes it as slow as a slow cable. `LUG_DEV_ROOM=<MB>` leaves that much
+//! room on it, and `LUG_DEV_IPAD=1` makes it an iPad.
+//!
+//! `LUG_DEV_CHURN=<times>`, with the sample phone's files, reads a folder again
+//! that often with other contents and looks for rows without a triangle.
+//!
+//! `LUG_DEV_DROP=<seconds>:<x>:<y>:<path>[:<path>…]`, or several with commas
+//! between, drags files over a point of the window, counted from its bottom
+//! left, that long after launch, and lets go. With `hover:` in front, it
+//! only holds them there. What each step came to is said on standard error.
+//! `promise=<name>` in place of a path stands for an item of the gallery that
+//! is only promised, as a drag out of Photos promises its pictures.
+//!
+//! `LUG_DEV_SAY=<seconds>` looks that often at the strip at the bottom of the
+//! window, and repeats what it says on standard error.
+//!
+//! `LUG_DEV_REHEARSE=1` finds the files a delete from the gallery is about on
+//! the phone's own list, names them on standard error, and deletes nothing.
+//! Without that, a build of this kind asks a phone to delete only the files in
+//! `LUG_DEV_ONLY=<name>=<bytes>,…`. `LUG_DEV_LOCKED=<seconds>:<seconds>` takes
+//! the phone to be locked from the first time after launch until the second.
+//!
+//! `LUG_DEV_OUT=<seconds>:<folder>` drags everything the gallery shows into a
+//! folder, by the calls a drop makes. `LUG_DEV_OUT=<seconds>:<folder>:<app>:<name>`
+//! does it with what is called that in the app's documents, folders between
+//! the two being opened one after the other.
 
 use super::files::{self, Row};
 use super::promise::{Promises, Source};
 use super::shell::{Shell, Tab};
 use super::{ns, on_main, session, type_identifier};
 use block2::RcBlock;
-use lug::afc;
+use super::incoming::Arrived;
+use lug::afc::{self, standin::StandIn};
 use lug::apps::App;
-use lug::gallery::{File, Item, Kind};
+use lug::gallery::{File, Item, Kind, Listing, Version};
 use lug::transfer;
-use lug::usbmux::Device;
+use lug::usbmux::{Device, Event};
 use objc2::rc::{Allocated, Retained};
-use objc2::runtime::{Bool, NSObject};
-use objc2::{define_class, msg_send, ClassType, MainThreadMarker, MainThreadOnly, Message};
+use objc2::runtime::{AnyObject, Bool, NSObject, NSObjectProtocol, ProtocolObject};
+use objc2::{define_class, msg_send, sel, ClassType, DefinedClass, MainThreadMarker, MainThreadOnly, Message};
 use objc2_app_kit::{
-    NSAppearance, NSAppearanceNameAqua, NSAppearanceNameDarkAqua, NSApplication, NSBezierPath, NSColor, NSEvent, NSEventModifierFlags,
-    NSEventType, NSFilePromiseProvider, NSImage, NSOpenPanel, NSResponder, NSWindow,
+    NSAppearance, NSAppearanceNameAqua, NSAppearanceNameDarkAqua, NSApplication, NSBezierPath, NSColor, NSDragOperation, NSDraggingFormation,
+    NSDraggingInfo, NSEvent, NSEventModifierFlags, NSEventType, NSFilePromiseProvider, NSImage, NSOpenPanel, NSPasteboard, NSPasteboardWriting, NSResponder,
+    NSSpringLoadingHighlight, NSWindow,
 };
-use objc2_foundation::{NSError, NSOperationQueue, NSPoint, NSRect, NSSize, NSString, NSURL};
-use std::collections::HashMap;
+use objc2_foundation::{NSArray, NSError, NSInteger, NSOperationQueue, NSPoint, NSRect, NSSize, NSString, NSURL};
+use std::cell::RefCell;
+use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::Mutex;
+use std::ptr::NonNull;
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -68,6 +107,21 @@ pub fn is_sample() -> bool {
     SAMPLE.load(Ordering::Relaxed)
 }
 
+/// When the app was launched, or near enough.
+fn begun() -> Instant {
+    static BEGUN: OnceLock<Instant> = OnceLock::new();
+    *BEGUN.get_or_init(Instant::now)
+}
+
+/// Whether the phone is taken to be locked: by `LUG_DEV_LOCKED`, and otherwise
+/// not if there is no real one. `None` when the phone has to be asked.
+pub fn is_locked() -> Option<bool> {
+    let times = std::env::var("LUG_DEV_LOCKED").unwrap_or_default();
+    let times = times.split_once(':').and_then(|(from, to)| Some(from.parse::<f64>().ok()?..to.parse::<f64>().ok()?));
+    let is_locked = times.is_some_and(|times| times.contains(&begun().elapsed().as_secs_f64()));
+    (is_locked || is_sample() || stand_in().is_some()).then_some(is_locked)
+}
+
 /// A small generator of numbers that look random and are the same every run.
 fn mix(seed: u64) -> u64 {
     let mut x = seed.wrapping_add(0x9E37_79B9_7F4A_7C15);
@@ -87,17 +141,70 @@ fn items() -> Vec<Item> {
                 2 | 3 => (Kind::Live, "HEIC", 2_100_000 + mix(seed + 500) % 1_900_000, 0.0),
                 _ => (Kind::Photo, "HEIC", 1_400_000 + mix(seed + 500) % 2_600_000, 0.0),
             };
-            let name = format!("IMG_{number:04}.{extension}");
-            Item {
-                name: name.clone(),
-                kind,
-                taken: 1_798_000_000.0 - i as f64 * 5400.0,
-                duration,
-                thumbnail: i.to_string(),
-                files: vec![File { path: format!("/DCIM/100APPLE/{name}"), name, size }],
+            let stem = format!("IMG_{number:04}");
+            let file = |name: String, size| File { path: format!("/DCIM/100APPLE/{name}"), name, size, fingerprint: None };
+            let mut files = vec![file(format!("{stem}.{extension}"), size)];
+            if kind == Kind::Live {
+                files.push(file(format!("{stem}.MOV"), 2_400_000 + mix(seed + 700) % 1_500_000));
             }
+            // One picture in twelve has an edited version, and a few are hidden.
+            let edited = kind != Kind::Live && i % 12 == 2;
+            let taken = 1_798_000_000.0 - i as f64 * 5400.0;
+            let version = if edited { Version::Original } else { Version::Only };
+            let sample = |version, hidden, files| {
+                let mut item = Item::new(kind, taken, files);
+                (item.version, item.hidden, item.duration) = (version, hidden, duration);
+                item
+            };
+            let item = sample(version, i % 31 == 30, files);
+            let other = edited.then(|| {
+                let path = format!("/PhotoData/Mutations/DCIM/100APPLE/{stem}/Adjustments/FullSizeRender.{}", extension.to_lowercase());
+                let files = vec![File { path, name: format!("IMG_E{number:04}.{extension}"), size: size / 100 * 93, fingerprint: None }];
+                sample(Version::Edited, false, files)
+            });
+            std::iter::once(item).chain(other)
         })
+        .flatten()
         .collect()
+}
+
+/// The phone made of the folder in `LUG_DEV_PHONE`.
+pub fn stand_in() -> Option<&'static StandIn> {
+    static PHONE: OnceLock<Option<StandIn>> = OnceLock::new();
+    let made = PHONE.get_or_init(|| {
+        let phone = StandIn::new(Path::new(&std::env::var_os("LUG_DEV_PHONE")?));
+        if let Some(speed) = std::env::var("LUG_DEV_SLOW").ok().and_then(|text| text.parse::<u64>().ok()) {
+            phone.faults.speed.store(speed * 1_000_000, Ordering::SeqCst);
+        }
+        if let Some(room) = std::env::var("LUG_DEV_ROOM").ok().and_then(|text| text.parse::<u64>().ok()) {
+            phone.faults.room.store(room * 1_000_000, Ordering::SeqCst);
+        }
+        Some(phone)
+    });
+    made.as_ref()
+}
+
+/// Attaches the stand-in, and unplugs it and plugs it in again when told to.
+fn attach_stand_in(shell: &Shell, phone: &'static StandIn) {
+    let device = |id| Device { id, udid: "stand-in".to_string(), usb: true, is_ipad: std::env::var_os("LUG_DEV_IPAD").is_some() };
+    shell.device_event(Event::Attached(device(1)));
+    let times = std::env::var("LUG_DEV_UNPLUG").unwrap_or_default();
+    let Some((away, back)) = times.split_once(':').and_then(|(away, back)| Some((away.parse::<f64>().ok()?, back.parse::<f64>().ok()?))) else { return };
+    thread::spawn(move || {
+        thread::sleep(Duration::from_secs_f64(away));
+        eprintln!("dev: unplugged");
+        phone.faults.away.store(true, Ordering::SeqCst);
+        // Every connection breaks with the next bytes that go over it.
+        phone.faults.cuts.store(64, Ordering::SeqCst);
+        phone.faults.cut_after.store(1, Ordering::SeqCst);
+        on_main(|shell| shell.device_event(Event::Detached(1)));
+        thread::sleep(Duration::from_secs_f64(back));
+        eprintln!("dev: plugged in again");
+        phone.faults.cuts.store(0, Ordering::SeqCst);
+        phone.faults.cut_after.store(0, Ordering::SeqCst);
+        phone.faults.away.store(false, Ordering::SeqCst);
+        on_main(move |shell| shell.device_event(Event::Attached(device(2))));
+    });
 }
 
 const PALETTE: [[f64; 3]; 10] = [
@@ -114,10 +221,12 @@ const PALETTE: [[f64; 3]; 10] = [
 ];
 
 /// A sample picture: a two-colour sky over a hill, as a small bitmap file.
-/// `folder` is the item's thumbnail folder, which for sample items is its number.
+/// `folder` is the item's thumbnail folder: the number in it picks the colours,
+/// so that both versions of a picture look the same.
 pub fn picture(folder: &str) -> Vec<u8> {
     const SIDE: usize = 320;
-    let seed = mix(folder.parse::<u64>().unwrap_or(0) + 77);
+    let number = folder.rsplit("IMG_").next().unwrap_or("").chars().take_while(char::is_ascii_digit).fold(0, |n, digit| n * 10 + digit as u64 - '0' as u64);
+    let seed = mix(number + 77);
     let top = PALETTE[(seed % 10) as usize];
     let bottom = PALETTE[((seed >> 8) % 10) as usize];
     let ground = PALETTE[((seed >> 16) % 10) as usize];
@@ -278,7 +387,7 @@ pub fn rename(app: &str, folder: &str, from: &str, to: &str) -> lug::Result<()> 
     with_tree(|tree| {
         let entries = tree.get_mut(&(app.to_string(), folder.to_string())).ok_or(lug::Error::Afc(8))?;
         if from.to_lowercase() != to.to_lowercase() && entries.iter().any(|entry| entry.0.to_lowercase() == to.to_lowercase()) {
-            return Err(lug::Error::Afc(transfer::EXISTS));
+            return Err(lug::Error::Afc(afc::EXISTS));
         }
         let entry = entries.iter_mut().find(|entry| entry.0 == from).ok_or(lug::Error::Afc(8))?;
         entry.0 = to.to_string();
@@ -315,6 +424,11 @@ define_class!(
     }
 );
 
+/// The window a key or a click goes to: the panel with the settings when it is open.
+fn in_front(shell: &Shell) -> Retained<NSWindow> {
+    shell.window.childWindows().and_then(|windows| windows.lastObject()).unwrap_or_else(|| shell.window.clone())
+}
+
 /// The memory for the app's window: a plain window, or with `LUG_DEV_FRONT`
 /// one that says it is the window in use.
 pub fn window(mtm: MainThreadMarker) -> Allocated<NSWindow> {
@@ -338,7 +452,24 @@ pub fn start(shell: &Shell, mtm: MainThreadMarker) -> bool {
     if look.is_some() {
         NSApplication::sharedApplication(mtm).setAppearance(look.as_deref());
     }
-    if std::env::var("LUG_DEV").as_deref() != Ok("sample") {
+    drops();
+    drag_out();
+    say();
+    if std::env::var_os("LUG_DEV_FRONT").is_some() {
+        thread::spawn(|| {
+            thread::sleep(Duration::from_secs(2));
+            on_main(|shell| {
+                shell.window.becomeMainWindow();
+                shell.window.becomeKeyWindow();
+                shell.window.display();
+            });
+        });
+    }
+    let is_sample = std::env::var("LUG_DEV").as_deref() == Ok("sample");
+    if !is_sample && stand_in().is_none() {
+        if std::env::var("LUG_DEV_SCENE").as_deref() == Ok("files") {
+            shell.select_tab(Tab::Files);
+        }
         return false;
     }
     // `LUG_DEV_DELETE_KEY=<seconds>`: after that long, the Delete key is pressed on whatever has the keyboard.
@@ -352,7 +483,7 @@ pub fn start(shell: &Shell, mtm: MainThreadMarker) -> bool {
                     NSPoint::new(0.0, 0.0),
                     NSEventModifierFlags::empty(),
                     0.0,
-                    shell.window.windowNumber(),
+                    in_front(shell).windowNumber(),
                     None,
                     &key,
                     &key,
@@ -369,6 +500,18 @@ pub fn start(shell: &Shell, mtm: MainThreadMarker) -> bool {
     // down in the window by way of the app's event queue, as a key from the keyboard does.
     for press in std::env::var("LUG_DEV_KEY").unwrap_or_default().split(',') {
         let Some((seconds, code)) = press.split_once(':') else { continue };
+        if let (Ok(seconds), "all") = (seconds.parse::<f64>(), code) {
+            thread::spawn(move || {
+                thread::sleep(Duration::from_secs_f64(seconds));
+                on_main(|shell| {
+                    let Some(responder) = shell.window.firstResponder() else { return };
+                    // SAFETY: the action takes a sender, which may be nil.
+                    let is_done = unsafe { responder.tryToPerform_with(sel!(selectAll:), None) };
+                    eprintln!("dev: select all: {is_done}");
+                });
+            });
+            continue;
+        }
         let (Ok(seconds), Ok(code)) = (seconds.parse::<f64>(), code.parse::<u16>()) else { continue };
         thread::spawn(move || {
             thread::sleep(Duration::from_secs_f64(seconds));
@@ -377,6 +520,9 @@ pub fn start(shell: &Shell, mtm: MainThreadMarker) -> bool {
                     36 | 76 => "\r",
                     53 => "\u{1b}",
                     51 => "\u{7f}",
+                    49 => " ",
+                    123 => "\u{F702}",
+                    124 => "\u{F703}",
                     _ => "",
                 });
                 let event = NSEvent::keyEventWithType_location_modifierFlags_timestamp_windowNumber_context_characters_charactersIgnoringModifiers_isARepeat_keyCode(
@@ -384,15 +530,19 @@ pub fn start(shell: &Shell, mtm: MainThreadMarker) -> bool {
                     NSPoint::new(0.0, 0.0),
                     NSEventModifierFlags::empty(),
                     0.0,
-                    shell.window.windowNumber(),
+                    in_front(shell).windowNumber(),
                     None,
                     &key,
                     &key,
                     false,
                     code,
                 );
-                if let (Some(event), Some(mtm)) = (event, MainThreadMarker::new()) {
+                let (Some(event), Some(mtm)) = (event, MainThreadMarker::new()) else { return };
+                if in_front(shell) == shell.window {
                     NSApplication::sharedApplication(mtm).postEvent_atStart(&event, false);
+                } else {
+                    // The app gives a key to the window in use, which the settings are not in the background.
+                    in_front(shell).sendEvent(&event);
                 }
             });
         });
@@ -413,7 +563,7 @@ pub fn start(shell: &Shell, mtm: MainThreadMarker) -> bool {
                             NSPoint::new(x, y),
                             NSEventModifierFlags::empty(),
                             0.0,
-                            shell.window.windowNumber(),
+                            in_front(shell).windowNumber(),
                             None,
                             0,
                             click,
@@ -427,19 +577,19 @@ pub fn start(shell: &Shell, mtm: MainThreadMarker) -> bool {
             });
         });
     }
-    if std::env::var_os("LUG_DEV_FRONT").is_some() {
-        thread::spawn(|| {
-            thread::sleep(Duration::from_secs(2));
-            on_main(|shell| {
-                shell.window.becomeMainWindow();
-                shell.window.becomeKeyWindow();
-                shell.window.display();
-            });
-        });
+    if let Some(phone) = stand_in() {
+        attach_stand_in(shell, phone);
+        if std::env::var("LUG_DEV_SCENE").as_deref() == Ok("files") {
+            shell.select_tab(Tab::Files);
+        }
+        return true;
     }
     SAMPLE.store(true, Ordering::Relaxed);
-    let generation = shell.adopt_sample(Device { id: 1, udid: "sample".to_string(), usb: true }, PHONE);
-    shell.gallery_loaded(generation, items());
+    let generation = shell.adopt_sample(Device { id: 1, udid: "sample".to_string(), usb: true, is_ipad: false }, PHONE);
+    if let Some(steps) = std::env::var("LUG_DEV_CHURN").ok().and_then(|steps| steps.parse().ok()) {
+        churn(generation, steps);
+    }
+    shell.gallery_loaded(generation, Listing { items: items(), elsewhere: 0, is_plain: false });
     let apps = apps();
     let names: Vec<String> = apps.iter().map(|app| app.id.clone()).collect();
     shell.apps_loaded(generation, apps);
@@ -452,7 +602,367 @@ pub fn start(shell: &Shell, mtm: MainThreadMarker) -> bool {
     } else {
         shell.gallery.select(&[1, 2, 8]);
     }
+    if let Some(pace) = std::env::var("LUG_DEV_PACE").ok().and_then(|pace| pace.parse::<f64>().ok()) {
+        pretend_to_copy(shell, pace * 1e6);
+    }
     true
+}
+
+/// Has the strip show a copy of 12 GB that goes on at so many bytes a second.
+fn pretend_to_copy(shell: &Shell, pace: f64) {
+    const BYTES: u64 = 12_000_000_000;
+    const FILES: u64 = 840;
+    let (progress, flight) = (shell.status.progress(), transfer::Flight::new());
+    progress.expect(BYTES, FILES);
+    shell.status.begin();
+    thread::spawn(move || {
+        let (start, _flight) = (Instant::now(), flight);
+        while progress.bytes_done.load(Ordering::Relaxed) < BYTES && !progress.is_cancelled() {
+            thread::sleep(Duration::from_millis(40));
+            let done = ((start.elapsed().as_secs_f64() * pace) as u64).min(BYTES);
+            progress.bytes_done.store(done, Ordering::Relaxed);
+            progress.files_done.store(done / (BYTES / FILES), Ordering::Relaxed);
+        }
+    });
+}
+
+struct DragIvars {
+    window: Retained<NSWindow>,
+    at: NSPoint,
+    pasteboard: Retained<NSPasteboard>,
+    number: NSInteger,
+}
+
+define_class!(
+    /// What a drag tells the view under it, for a drag nobody's hand makes.
+    #[unsafe(super(NSObject))]
+    #[thread_kind = MainThreadOnly]
+    #[name = "LugDrag"]
+    #[ivars = DragIvars]
+    struct Drag;
+
+    unsafe impl NSObjectProtocol for Drag {}
+
+    unsafe impl NSDraggingInfo for Drag {
+        #[unsafe(method_id(draggingDestinationWindow))]
+        fn window(&self) -> Option<Retained<NSWindow>> {
+            Some(self.ivars().window.clone())
+        }
+
+        #[unsafe(method(draggingSourceOperationMask))]
+        fn mask(&self) -> NSDragOperation {
+            NSDragOperation::Copy
+        }
+
+        #[unsafe(method(draggingLocation))]
+        fn at(&self) -> NSPoint {
+            self.ivars().at
+        }
+
+        #[unsafe(method(draggedImageLocation))]
+        fn image_at(&self) -> NSPoint {
+            self.ivars().at
+        }
+
+        #[unsafe(method_id(draggedImage))]
+        fn image(&self) -> Option<Retained<NSImage>> {
+            None
+        }
+
+        #[unsafe(method_id(draggingPasteboard))]
+        fn pasteboard(&self) -> Retained<NSPasteboard> {
+            self.ivars().pasteboard.clone()
+        }
+
+        #[unsafe(method_id(draggingSource))]
+        fn source(&self) -> Option<Retained<AnyObject>> {
+            None
+        }
+
+        #[unsafe(method(draggingSequenceNumber))]
+        fn number(&self) -> NSInteger {
+            self.ivars().number
+        }
+
+        #[unsafe(method(slideDraggedImageTo:))]
+        fn slide(&self, _to: NSPoint) {}
+
+        #[unsafe(method(draggingFormation))]
+        fn formation(&self) -> NSDraggingFormation {
+            NSDraggingFormation::Default
+        }
+
+        #[unsafe(method(setDraggingFormation:))]
+        fn set_formation(&self, _formation: NSDraggingFormation) {}
+
+        #[unsafe(method(animatesToDestination))]
+        fn animates(&self) -> bool {
+            false
+        }
+
+        #[unsafe(method(setAnimatesToDestination:))]
+        fn set_animates(&self, _animates: bool) {}
+
+        #[unsafe(method(numberOfValidItemsForDrop))]
+        fn valid_items(&self) -> NSInteger {
+            1
+        }
+
+        #[unsafe(method(setNumberOfValidItemsForDrop:))]
+        fn set_valid_items(&self, _n: NSInteger) {}
+
+        #[unsafe(method(springLoadingHighlight))]
+        fn highlight(&self) -> NSSpringLoadingHighlight {
+            NSSpringLoadingHighlight::None
+        }
+
+        #[unsafe(method(resetSpringLoading))]
+        fn reset_springs(&self) {}
+    }
+
+    impl Drag {
+        /// The system's grids ask a real drag for this.
+        #[unsafe(method(_lastDragDestinationOperation))]
+        fn last_operation(&self) -> NSDragOperation {
+            NSDragOperation::Copy
+        }
+    }
+);
+
+/// Carries out the drags of `LUG_DEV_DROP`.
+fn drops() {
+    for drop in std::env::var("LUG_DEV_DROP").unwrap_or_default().split(',') {
+        let hovers = drop.starts_with("hover:");
+        let mut parts = drop.trim_start_matches("hover:").split(':');
+        let mut number = || parts.next()?.parse::<f64>().ok();
+        let (Some(seconds), Some(x), Some(y)) = (number(), number(), number()) else { continue };
+        let paths: Vec<String> = parts.map(str::to_string).collect();
+        thread::spawn(move || {
+            thread::sleep(Duration::from_secs_f64(seconds));
+            // Not within the window's own state: the views ask for that themselves.
+            dispatch2::DispatchQueue::main().exec_async(move || {
+                let window = super::with_shell(|shell| shell.window.clone());
+                if let (Some(window), Some(mtm)) = (window, MainThreadMarker::new()) {
+                    drag_in(mtm, window, NSPoint::new(x, y), &paths, hovers);
+                }
+            });
+        });
+    }
+}
+
+/// Reads the first app's folder again and again, each time with other files
+/// and folders in it, opens and closes rows in between, and looks whether
+/// each row that can be opened has its triangle.
+fn churn(generation: u64, steps: usize) {
+    let mut random = std::process::id() as u64;
+    let mut next = move |below: u64| {
+        random = random.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        (random >> 33) % below
+    };
+    let name = apps()[0].name.clone();
+    thread::spawn(move || {
+        thread::sleep(Duration::from_secs(2));
+        let wrong = Arc::new(AtomicUsize::new(0));
+        for step in 0..steps {
+            let rows: Vec<Row> = (0..18).filter(|_| next(5) > 1).map(|n| Row::new(&format!("Entry {n}"), n % 3 != 0, n * 1000, 0)).collect();
+            let (turned, name, wrong) = (next(3) == 0, name.clone(), wrong.clone());
+            let row = next(14) as usize;
+            let all = next(10) == 0;
+            on_main(move |shell| {
+                let bare = shell.files.rows_without_triangle();
+                if bare > 0 {
+                    wrong.fetch_add(1, Ordering::Relaxed);
+                }
+                if all {
+                    // What Refresh comes to.
+                    shell.apps_loaded(generation, apps());
+                    shell.files.open_first(2);
+                }
+                if let Some((_, _, id)) = shell.files.root_named(&name) {
+                    shell.files.listed(generation, id, Ok(rows));
+                }
+                if turned && row > 0 {
+                    shell.files.turn(row);
+                }
+                if (step + 1) % 100 == 0 || step + 1 == steps {
+                    eprintln!("dev: {} times read again, {} times a row had no triangle", step + 1, wrong.load(Ordering::Relaxed));
+                }
+            });
+            thread::sleep(Duration::from_millis(12));
+        }
+    });
+}
+
+thread_local! {
+    /// The promises a drag of `LUG_DEV_DROP` carries.
+    static PROMISED: RefCell<VecDeque<Retained<NSFilePromiseProvider>>> = const { RefCell::new(VecDeque::new()) };
+}
+
+/// Has the next promised file written into `folder` and tells `reader`.
+/// AppKit does this only for a drag that a hand makes; for one of
+/// `LUG_DEV_DROP` this takes its place. False when there is no such drag.
+pub fn receive(folder: &NSURL, queue: &NSOperationQueue, reader: &RcBlock<dyn Fn(NonNull<NSURL>, *mut NSError)>) -> bool {
+    let Some(provider) = PROMISED.with_borrow_mut(VecDeque::pop_front) else { return false };
+    let delegate: Retained<AnyObject> = provider.delegate().expect("dev: a promise nobody keeps").into();
+    // SAFETY: the delegate's methods, with the arguments AppKit passes; the blocks own what they use.
+    unsafe {
+        let name: Retained<NSString> = msg_send![&*delegate, filePromiseProvider: &*provider, fileNameForType: &*provider.fileType()];
+        let url = folder.URLByAppendingPathComponent(&name).expect("dev: no place for a promised file");
+        let own: Retained<NSOperationQueue> = msg_send![&*delegate, operationQueueForFilePromiseProvider: &*provider];
+        let (queue, reader) = (queue.retain(), reader.clone());
+        let work = RcBlock::new(move || {
+            let (queue, reader, there) = (queue.clone(), reader.clone(), url.clone());
+            let done = RcBlock::new(move |error: *mut NSError| {
+                let (reader, there, error) = (reader.clone(), there.clone(), Retained::retain(error));
+                queue.addOperationWithBlock(&RcBlock::new(move || {
+                    let error = error.as_ref().map_or(std::ptr::null(), Retained::as_ptr).cast_mut();
+                    reader.call((NonNull::from(&*there), error));
+                }));
+            });
+            let _: () = msg_send![&*delegate, filePromiseProvider: &*provider, writePromiseToURL: &*url, completionHandler: &*done];
+        });
+        own.addOperationWithBlock(&work);
+    }
+    true
+}
+
+/// Drags files over a point of the window and lets go, by the calls AppKit makes for a drag.
+fn drag_in(mtm: MainThreadMarker, window: Retained<NSWindow>, at: NSPoint, paths: &[String], hovers: bool) {
+    static NUMBER: AtomicIsize = AtomicIsize::new(9000);
+    // `promise=IMG_0001.JPG`, or `promise=201APPLE/IMG_0001.JPG` where two have that name.
+    let promise = |wanted: &str| {
+        let (folder, name) = wanted.rsplit_once('/').unwrap_or(("", wanted));
+        let made = super::with_shell(|shell| {
+            let item = shell.gallery.items().iter().find(|item| item.name == name && item.family().0.ends_with(folder))?.clone();
+            Some(shell.promises.provider(&item.name, &type_identifier(&item.name, false), Source::Gallery(item.files.clone()), item.size(), item.files.len() as u64))
+        });
+        let made = made.flatten().expect("dev: no such item in the gallery");
+        PROMISED.with_borrow_mut(|promised| promised.push_back(made.clone()));
+        made
+    };
+    let things: Vec<Retained<ProtocolObject<dyn NSPasteboardWriting>>> = paths
+        .iter()
+        .map(|path| match path.strip_prefix("promise=") {
+            Some(name) => ProtocolObject::from_retained(promise(name)),
+            None => ProtocolObject::from_retained(NSURL::fileURLWithPath(&ns(path))),
+        })
+        .collect();
+    let pasteboard = NSPasteboard::pasteboardWithUniqueName();
+    pasteboard.clearContents();
+    pasteboard.writeObjects(&NSArray::from_retained_slice(&things));
+    // The view under the pointer that takes drags, or the nearest one around it that does.
+    let mut view = window.contentView().and_then(|content| content.hitTest(at));
+    while let Some(one) = view.as_ref().filter(|one| one.registeredDraggedTypes().is_empty()) {
+        // SAFETY: a view's superview is alive for as long as the view is in the window.
+        view = unsafe { one.superview() };
+    }
+    let Some(view) = view else { return eprintln!("dev: nothing at {:.0}, {:.0} takes a drop", at.x, at.y) };
+    let ivars = DragIvars { window, at, pasteboard, number: NUMBER.fetch_add(1, Ordering::Relaxed) };
+    let drag = Drag::alloc(mtm).set_ivars(ivars);
+    // SAFETY: NSObject's `init` is the designated initializer of the superclass.
+    let drag: Retained<Drag> = unsafe { msg_send![super(drag), init] };
+    // The system may have put a class of its own in front of the view's.
+    let name = view.class().name().to_string_lossy().trim_start_matches("NSKVONotifying_").to_string();
+    // SAFETY: these are the messages a view that takes drags gets, with the argument each has.
+    let (entered, updated): (NSDragOperation, NSDragOperation) = unsafe { (msg_send![&*view, draggingEntered: &*drag], msg_send![&*view, draggingUpdated: &*drag]) };
+    let said = super::with_shell(|shell| shell.status.text()).unwrap_or_default();
+    let bare = super::with_shell(|shell| shell.files.rows_without_triangle()).unwrap_or_default();
+    if bare > 0 {
+        eprintln!("dev: FAILED: {bare} rows that can be opened have no triangle");
+    }
+    if !name.starts_with("Lug") {
+        eprintln!("dev: FAILED: {name} keeps the drag from what is behind it");
+    }
+    eprintln!("dev: a drag over {name}: {}; \u{201c}{said}\u{201d}", if updated == NSDragOperation::Copy { "would be copied" } else { "refused" });
+    if hovers {
+        return;
+    }
+    let mut taken = false;
+    if entered != NSDragOperation::None || updated != NSDragOperation::None {
+        // SAFETY: as above.
+        unsafe {
+            let ready: bool = !view.respondsToSelector(sel!(prepareForDragOperation:)) || msg_send![&*view, prepareForDragOperation: &*drag];
+            taken = ready && msg_send![&*view, performDragOperation: &*drag];
+            if taken && view.respondsToSelector(sel!(concludeDragOperation:)) {
+                let _: () = msg_send![&*view, concludeDragOperation: &*drag];
+            }
+        }
+    } else {
+        // SAFETY: as above.
+        let _: () = unsafe { msg_send![&*view, draggingExited: &*drag] };
+    }
+    if view.respondsToSelector(sel!(draggingEnded:)) {
+        // SAFETY: as above.
+        let _: () = unsafe { msg_send![&*view, draggingEnded: &*drag] };
+    }
+    eprintln!("dev: let go: {}", if taken { "taken" } else { "not taken" });
+    // The system's own is emptied by the next drag; this one is nobody's but ours.
+    drag.ivars().pasteboard.clearContents();
+    // SAFETY: nobody else knows its name, and it is not used after this.
+    let _: () = unsafe { msg_send![&*drag.ivars().pasteboard, releaseGlobally] };
+}
+
+/// Repeats what the strip at the bottom of the window says on standard error.
+fn say() {
+    let begun = begun();
+    let Some(pause) = std::env::var("LUG_DEV_SAY").ok().and_then(|text| text.parse::<f64>().ok()) else { return };
+    thread::spawn(move || loop {
+        thread::sleep(Duration::from_secs_f64(pause));
+        on_main(move |shell| {
+            static LAST: Mutex<String> = Mutex::new(String::new());
+            let text = shell.status.text();
+            let mut last = LAST.lock().unwrap();
+            if *last != text {
+                eprintln!("dev: {:6.1} s: {text}", begun.elapsed().as_secs_f64());
+                *last = text;
+            }
+        });
+    });
+}
+
+/// Carries out the drag of `LUG_DEV_OUT`.
+fn drag_out() {
+    let wanted = std::env::var("LUG_DEV_OUT").unwrap_or_default();
+    let mut parts = wanted.split(':').map(str::to_string);
+    let (Some(seconds), Some(folder)) = (parts.next().and_then(|text| text.parse::<f64>().ok()), parts.next().map(PathBuf::from)) else { return };
+    let names: Vec<String> = parts.collect();
+    thread::spawn(move || {
+        thread::sleep(Duration::from_secs_f64(seconds));
+        let Some((name, above)) = names.split_last() else { return on_main(move |shell| drag_gallery(shell, &folder)) };
+        for row in above.to_vec() {
+            on_main(move |shell| match shell.files.row_named(&row) {
+                Some(row) => shell.files.turn(row),
+                None => eprintln!("dev: FAILED: no row {row}"),
+            });
+            thread::sleep(Duration::from_millis(1500));
+        }
+        let name = name.clone();
+        on_main(move |shell| match shell.files.row_named(&name).and_then(|row| shell.files.promise_at(row)) {
+            Some(provider) => {
+                shell.promises.drag_began();
+                drop_promise(&shell.promises, provider, &folder, name);
+            }
+            None => eprintln!("dev: FAILED: nothing to drag called {name}"),
+        });
+    });
+}
+
+/// Drags everything in the gallery into a folder.
+fn drag_gallery(shell: &Shell, folder: &Path) {
+    let items = shell.gallery.items();
+    eprintln!("dev: copying {} gallery items into {}", items.len(), folder.display());
+    let made: Vec<_> = items
+        .iter()
+        .map(|item| {
+            let source = Source::Gallery(item.files.clone());
+            let provider = shell.promises.provider(&item.name, &type_identifier(&item.name, false), source, item.size(), item.files.len() as u64);
+            (provider, format!("{} ({} files)", item.name, item.files.len()))
+        })
+        .collect();
+    shell.promises.drag_began();
+    for (provider, label) in made {
+        drop_promise(&shell.promises, provider, folder, label);
+    }
 }
 
 /// Does what AppKit does when a promise is dropped on a folder: asks for the
@@ -497,13 +1007,7 @@ pub fn gallery_ready(shell: &Shell) {
     if is_sample() || DONE.swap(true, Ordering::Relaxed) {
         return;
     }
-    let items = shell.gallery.items();
-    eprintln!("dev: copying {} gallery items into {folder}", items.len());
-    for item in items.iter() {
-        let source = Source::Gallery(item.files.clone());
-        let provider = shell.promises.provider(&item.name, &type_identifier(&item.name, false), source, item.size(), item.files.len() as u64);
-        drop_promise(&shell.promises, provider, Path::new(&folder), format!("{} ({} files)", item.name, item.files.len()));
-    }
+    drag_gallery(shell, Path::new(&folder));
     STARTED.store(true, Ordering::SeqCst);
 }
 
@@ -539,7 +1043,7 @@ pub fn apps_ready(shell: &Shell, generation: u64) {
         let Some(mut connection) = session::phone().and_then(|phone| phone.documents(&app).ok()) else { return eprintln!("dev: no connection to {wanted}") };
         eprintln!("dev: sending {} bytes into {wanted}", data.len());
         let sent = Instant::now();
-        files::upload(vec![local.clone()], app.clone(), documents.clone(), node, generation);
+        files::upload(Arrived::here(vec![local.clone()]), app.clone(), documents.clone());
         let arrived = (0..2400).any(|_| {
             thread::sleep(Duration::from_millis(25));
             connection.info(&remote).map(|info| info.size == data.len() as u64).unwrap_or(false)
